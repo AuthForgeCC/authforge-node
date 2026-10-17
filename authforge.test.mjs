@@ -11,9 +11,13 @@ import {
   AuthForgeError,
   definitiveErrorCodes,
   formatActivationRequest,
+  hwidFromMachineId,
   isTransientError,
   knownServerErrors,
+  normalizeMachineId,
+  parseIoregPlatformUuid,
   parseLicenseFile,
+  parseRegQueryMachineGuid,
   transientErrorCodes,
   verifyLicenseFile,
   verifyPayloadSignatureEd25519,
@@ -1596,4 +1600,39 @@ test("self-serve activation codes are known and fatal", () => {
     assert.ok(definitiveErrorCodes.includes(code), code);
     assert.equal(new AuthForgeError(code).fatal, true, code);
   }
+});
+
+test("HWID v2 helpers match hwid_vectors.json", async () => {
+  const vectors = JSON.parse(await readFile(path.join(here, "hwid_vectors.json"), "utf8"));
+  assert.equal(vectors.version, 2);
+  for (const c of vectors.hwid) {
+    assert.equal(hwidFromMachineId(c.appId, c.machineId), c.hwid, c.name);
+  }
+  for (const c of vectors.normalize) {
+    assert.equal(normalizeMachineId(c.raw), c.expect, c.name);
+  }
+  for (const c of vectors.ioreg) {
+    assert.equal(parseIoregPlatformUuid(c.output), c.expect, c.name);
+  }
+  for (const c of vectors.regQuery) {
+    assert.equal(parseRegQueryMachineGuid(c.output), c.expect, c.name);
+  }
+});
+
+test("HWID override still bypasses machine id derivation", () => {
+  const client = new AuthForgeClient({ appId: "app-id", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride: "  tg:42  " });
+  assert.equal(client.getHwid(), "tg:42");
+});
+
+test("macOS HWID comes from IOPlatformUUID and is stable", { skip: process.platform !== "darwin" }, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const output = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], { encoding: "utf8" });
+  const machineId = normalizeMachineId(parseIoregPlatformUuid(output));
+  assert.ok(machineId, "IOPlatformUUID not found");
+  const options = { appId: "live-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+  const first = new AuthForgeClient(options).getHwid();
+  const second = new AuthForgeClient(options).getHwid();
+  assert.equal(first, second);
+  assert.equal(first, hwidFromMachineId("live-app", machineId));
+  assert.notEqual(first, new AuthForgeClient({ ...options, appId: "other-app" }).getHwid());
 });

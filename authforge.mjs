@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
@@ -559,6 +560,102 @@ function postJson(urlText, body, timeoutSeconds) {
     request.write(payload);
     request.end();
   });
+}
+
+// HWID v2: sha256("authforge-hwid-v2|" + appId + "|" + machineId), where machineId is
+// the OS machine id (macOS IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid).
+// Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
+const HWID_V2_PREFIX = "authforge-hwid-v2|";
+const MACHINE_ID_COMMAND_TIMEOUT_MS = 2000;
+const LINUX_MACHINE_ID_PATHS = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
+
+/**
+ * Derive the HWID from an already-normalized machine id (or a `legacy:` fallback id).
+ * @param {string} appId
+ * @param {string} machineId
+ * @returns {string}
+ */
+export function hwidFromMachineId(appId, machineId) {
+  return createHash("sha256").update(`${HWID_V2_PREFIX}${appId}|${machineId}`, "utf8").digest("hex");
+}
+
+/**
+ * Trim and lowercase an OS machine id; `null` when it is not a usable id.
+ * @param {string | null | undefined} raw
+ * @returns {string | null}
+ */
+export function normalizeMachineId(raw) {
+  if (typeof raw !== "string") return null;
+  const value = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").toLowerCase();
+  if (value.length < 8 || value.length > 128) return null;
+  if (!/^[0-9a-f-]+$/.test(value)) return null;
+  if (/^[0-]+$/.test(value)) return null;
+  return value;
+}
+
+/**
+ * Extract IOPlatformUUID from `ioreg -rd1 -c IOPlatformExpertDevice` output.
+ * @param {string} output
+ * @returns {string | null}
+ */
+export function parseIoregPlatformUuid(output) {
+  const match = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(String(output ?? ""));
+  return match ? match[1] : null;
+}
+
+/**
+ * Extract MachineGuid from `reg.exe query ... /v MachineGuid` output.
+ * @param {string} output
+ * @returns {string | null}
+ */
+export function parseRegQueryMachineGuid(output) {
+  for (const line of String(output ?? "").split(/\r?\n/)) {
+    const tokens = line.split(/[ \t\r\n]+/).filter(Boolean);
+    if (tokens.length >= 3 && tokens[0].toLowerCase() === "machineguid" && tokens[1] === "REG_SZ") {
+      return tokens[2];
+    }
+  }
+  return null;
+}
+
+function runMachineIdCommand(file, args) {
+  try {
+    return execFileSync(file, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: MACHINE_ID_COMMAND_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function readOsMachineId() {
+  try {
+    if (process.platform === "darwin") {
+      return normalizeMachineId(parseIoregPlatformUuid(runMachineIdCommand("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"])));
+    }
+    if (process.platform === "linux") {
+      for (const file of LINUX_MACHINE_ID_PATHS) {
+        try {
+          const id = normalizeMachineId(readFileSync(file, "utf8"));
+          if (id) return id;
+        } catch {
+          // missing or unreadable: try the next source
+        }
+      }
+      return null;
+    }
+    if (process.platform === "win32") {
+      const regExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+      const output = runMachineIdCommand(regExe, ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"]);
+      return normalizeMachineId(parseRegQueryMachineGuid(output));
+    }
+  } catch {
+    // fall through to the legacy fingerprint
+  }
+  return null;
 }
 
 export class AuthForgeClient {
@@ -1433,6 +1530,12 @@ export class AuthForgeClient {
   }
 
   _getHwid() {
+    const machineId = readOsMachineId() ?? `legacy:${this._legacyFingerprint()}`;
+    return hwidFromMachineId(this.appId, machineId);
+  }
+
+  // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
+  _legacyFingerprint() {
     const mac = this._safeMacAddress();
     const cpu = this._safeCpuInfo();
     const host = this._safeHostname();

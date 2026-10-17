@@ -212,6 +212,15 @@ export interface CreateActivationRequestOptions {
 /** Armored `.authforge-request` text from explicit fields. */
 export declare function formatActivationRequest(fields: ActivationRequestFields): string;
 
+/** HWID v2: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` as lowercase hex. */
+export declare function hwidFromMachineId(appId: string, machineId: string): string;
+/** Trimmed, lowercased OS machine id, or `null` if it is not a usable id. */
+export declare function normalizeMachineId(raw: string | null | undefined): string | null;
+/** `IOPlatformUUID` from `ioreg -rd1 -c IOPlatformExpertDevice` output, or `null`. */
+export declare function parseIoregPlatformUuid(output: string): string | null;
+/** `MachineGuid` from `reg.exe query ... /v MachineGuid` output, or `null`. */
+export declare function parseRegQueryMachineGuid(output: string): string | null;
+
 /**
  * Verify a `.authforge` file locally (no network). Check order:
  * bad_armor -> bad_signature -> unsupported_version -> malformed_payload ->
