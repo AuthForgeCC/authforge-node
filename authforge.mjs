@@ -236,7 +236,7 @@ const ACTIVATION_REQUEST_VERSION = 1;
 const ACTIVATION_REQUEST_TYP = "authforge-activation-request";
 const BEGIN_ACTIVATION_REQUEST = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 const END_ACTIVATION_REQUEST = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-const SDK_TAG = "node/1.5.0";
+const SDK_TAG = "node/2.0.0";
 const MAX_REQUEST_HWID = 256;
 const MAX_REQUEST_MACHINE_NAME = 128;
 const MAX_REQUEST_OS = 64;
@@ -1309,7 +1309,8 @@ export class AuthForgeClient {
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
     }
-    const responseObject = await this._postJson("/auth/validate", body);
+    // Network failures surface once, as login_failed / network_error.
+    const responseObject = await this._postJson("/auth/validate", body, { skipFailureHook: true });
     const expectedNonce = String(body.nonce ?? "").trim();
     this._applySignedResponse(responseObject, expectedNonce, licenseKey, "validate");
   }

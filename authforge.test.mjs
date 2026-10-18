@@ -675,6 +675,48 @@ test("without onFailure, a login failure still exits", async (t) => {
   );
 });
 
+test("login network error is reported once, as login_failed", async () => {
+  // Closed port: connection refused on both attempts.
+  const { client, failures, sleeps } = await onlineClient("http://127.0.0.1:9");
+  client.logout();
+  assert.equal(await client.login("license-key"), false);
+  assert.deepEqual(
+    failures.map((f) => [f.reason, f.error?.code]),
+    [["login_failed", "network_error"]],
+  );
+  assertTransient(failures[0].error, "network_error");
+  assert.match(failures[0].error.message, /^url_error: /);
+  assert.deepEqual(sleeps, [2], "one network retry");
+  assert.equal(client.isAuthenticated(), false);
+});
+
+test("login timeout is reported once, as login_failed", async () => {
+  await withServer(
+    () => null,
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = await onlineClient(apiBaseUrl, { requestTimeout: 0.2 });
+      client.logout();
+      assert.equal(await client.login("license-key"), false);
+      assert.deepEqual(
+        failures.map((f) => [f.reason, f.error?.code]),
+        [["login_failed", "timeout"]],
+      );
+      assert.equal(requests(), 2, "one network retry");
+    },
+  );
+});
+
+test("without onFailure, a login network error exits once", async (t) => {
+  const exit = t.mock.method(process, "exit", () => {});
+  const { client } = await onlineClient("http://127.0.0.1:9", { onFailure: null });
+  client.logout();
+  assert.equal(await client.login("license-key"), false);
+  assert.deepEqual(
+    exit.mock.calls.map((call) => call.arguments),
+    [[1]],
+  );
+});
+
 for (const [label, code, status] of [
   ["transient", "system_error", 500],
   ["definitive", "revoked", 410],

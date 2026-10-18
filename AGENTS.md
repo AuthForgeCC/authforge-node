@@ -243,7 +243,7 @@ Codes (all fatal): `offline_activation_disabled` (app has not opted in), `offlin
 
 ### Custom error handling
 
-Server error codes appear as `AuthForgeError` in the `error` passed to `onFailure`: `error.code` is the code (for example `invalid_key`, `revoked`, `hwid_mismatch`), `error.message` the message. Reasons are `login_failed`, `heartbeat_failed`, `network_error` (login only), or `offline_login_failed`. For `heartbeat_failed`, `error` is always an `AuthForgeError`; use `error.transient` to tolerate outages.
+Server error codes appear as `AuthForgeError` in the `error` passed to `onFailure`: `error.code` is the code (for example `invalid_key`, `revoked`, `hwid_mismatch`), `error.message` the message. Reasons are `login_failed`, `heartbeat_failed`, `offline_login_failed`, or `network_error` (`selfBan()` only). A `login()` network failure is reported once, as `login_failed` with `error.code` `network_error` or `timeout`. For `heartbeat_failed`, `error` is always an `AuthForgeError`; use `error.transient` to tolerate outages.
 
 ```js
 import { AuthForgeError } from "@authforgecc/sdk";

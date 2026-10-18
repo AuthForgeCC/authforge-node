@@ -300,6 +300,8 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 
 If authentication fails (login rejected, check-in fails, grace period expired, signature mismatch, etc.), the SDK calls your `onFailure` callback if one is provided. Without a callback, a transient background check failure (network outage, `rate_limited`, `system_error`, ...) writes a one-line warning to stderr and check-ins continue; every other failure (a rejected `login()`, a definitive check-in answer, the grace period running out) **calls `process.exit(1)` to terminate the process**, so your app cannot keep running without a valid license. `process.exit` does not wait for pending writes, so set `onFailure` if your app has anything to save.
 
+A failed `login()` reports once, as `onFailure("login_failed", error)`; when AuthForge is unreachable after the network retry, `error.code` is `network_error` or `timeout`.
+
 **`validateLicense()`** is different: it never starts background checks, does not mutate the client's stored session, and **never** invokes `onFailure` or exits the process. Inspect the returned `valid` / `code` fields instead.
 
 Recognized server errors (`knownServerErrors`):
