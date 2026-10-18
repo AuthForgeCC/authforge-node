@@ -919,9 +919,9 @@ export class AuthForgeClient {
     };
     let responseObject;
     try {
-      // Same retries as login(); skipFailureHook so a network failure throws
-      // instead of reaching onFailure / process.exit.
-      responseObject = await this._postJson("/auth/offline/activate", body, { skipFailureHook: true });
+      // Same retries as login(); a network failure throws, never reaching
+      // onFailure / process.exit.
+      responseObject = await this._postJson("/auth/offline/activate", body);
     } catch (error) {
       throw this._toAuthForgeError(error);
     }
@@ -1244,7 +1244,7 @@ export class AuthForgeClient {
       hwid: this._hwid,
     };
     // Network failures surface once, as heartbeat_failed / network_error.
-    const responseObject = await this._postJson("/auth/heartbeat", body, { skipFailureHook: true });
+    const responseObject = await this._postJson("/auth/heartbeat", body);
     if (generation !== this._sessionGeneration) {
       return;
     }
@@ -1310,7 +1310,7 @@ export class AuthForgeClient {
       body.ttlSeconds = this.ttlSeconds;
     }
     // Network failures surface once, as login_failed / network_error.
-    const responseObject = await this._postJson("/auth/validate", body, { skipFailureHook: true });
+    const responseObject = await this._postJson("/auth/validate", body);
     const expectedNonce = String(body.nonce ?? "").trim();
     this._applySignedResponse(responseObject, expectedNonce, licenseKey, "validate");
   }
@@ -1335,7 +1335,7 @@ export class AuthForgeClient {
       if (this.ttlSeconds !== null) {
         body.ttlSeconds = this.ttlSeconds;
       }
-      const responseObject = await this._postJson("/auth/validate", body, { skipFailureHook: true });
+      const responseObject = await this._postJson("/auth/validate", body);
       const expectedNonce = String(body.nonce ?? "").trim();
       const parsed = this._parseValidateSuccess(responseObject, expectedNonce);
       return {
@@ -1448,8 +1448,9 @@ export class AuthForgeClient {
     this._authenticated = true;
   }
 
-  async _postJson(path, data, options = {}) {
-    const skipFailureHook = Boolean(options.skipFailureHook);
+  // Throws on every failure and never calls onFailure: each caller reports
+  // a failure once, in its own way.
+  async _postJson(path, data) {
     const url = `${this.apiBaseUrl}${path}`;
     const body = { ...data };
     let rateAttempt = 0;
@@ -1473,9 +1474,6 @@ export class AuthForgeClient {
             networkAttempt += 1;
             await this._sleep(NETWORK_RETRY_DELAY);
             continue;
-          }
-          if (!skipFailureHook) {
-            this._fail("network_error", error);
           }
           const code = error instanceof Error && error.message === "timeout" ? "timeout" : "network_error";
           throw new AuthForgeError(code, `url_error: ${error}`, { cause: error });

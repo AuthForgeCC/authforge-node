@@ -192,9 +192,8 @@ test("validateLicense verifies response without heartbeat or session mutation", 
     () => {},
   );
   client._generateNonce = () => "nonce-validate-001";
-  client._postJson = async (path, body, opts) => {
+  client._postJson = async (path, body) => {
     assert.equal(path, "/auth/validate");
-    assert.equal(opts?.skipFailureHook, true);
     assert.equal(body.nonce, "nonce-validate-001");
     return {
       status: "ok",
@@ -716,6 +715,34 @@ test("without onFailure, a login network error exits once", async (t) => {
     [[1]],
   );
 });
+
+for (const [label, prepare] of [
+  ["session-token", () => {}],
+  ["license-key", (client) => {
+    client._sessionToken = null;
+  }],
+]) {
+  for (const withCallback of [true, false]) {
+    test(`selfBan (${label}) network error rejects once, never onFailure or exit${withCallback ? "" : ", even without onFailure"}`, async (t) => {
+      const exit = t.mock.method(process, "exit", () => {});
+      // Closed port: connection refused on both attempts.
+      const { client, failures, sleeps } = await onlineClient(
+        "http://127.0.0.1:9",
+        withCallback ? {} : { onFailure: null },
+      );
+      prepare(client);
+      await assert.rejects(client.selfBan(), (error) => {
+        assert.ok(error instanceof AuthForgeError);
+        assertTransient(error, "network_error");
+        assert.match(error.message, /^url_error: /);
+        return true;
+      });
+      assert.deepEqual(sleeps, [2], "one network retry");
+      assert.equal(failures.length, 0);
+      assert.equal(exit.mock.calls.length, 0);
+    });
+  }
+}
 
 for (const [label, code, status] of [
   ["transient", "system_error", 500],

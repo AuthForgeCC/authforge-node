@@ -40,8 +40,9 @@ export interface AuthForgeClientOptions {
   heartbeatInterval?: number;
   apiBaseUrl?: string;
   /**
-   * Called on `login_failed`, `heartbeat_failed`, `offline_login_failed` and
-   * `network_error` (`selfBan()` only). For `heartbeat_failed`, `error` is an
+   * Called on `login_failed`, `heartbeat_failed` and `offline_login_failed`.
+   * `selfBan()` failures, network ones included, reject instead and never
+   * call it. For `heartbeat_failed`, `error` is an
    * `AuthForgeError`: transient failures keep checking in, fatal ones have
    * already cleared the session. The callback may call `logout()`,
    * `isAuthenticated()` or `login()`. Without a callback, a transient
