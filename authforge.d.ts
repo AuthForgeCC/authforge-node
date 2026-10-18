@@ -259,6 +259,19 @@ export interface ActivateOfflineOptions {
   path?: string | null;
 }
 
+export interface SelfBanOptions {
+  /** Blacklist this machine's HWID. Default `true`. */
+  blacklistHwid?: boolean;
+  /** Blacklist the caller's IP. Default `true`. */
+  blacklistIp?: boolean;
+  /** Revoke the license. Default `true`; only honored in post-session mode. */
+  revokeLicense?: boolean;
+  /** Session to ban with (post-session mode). Defaults to the current session. */
+  sessionToken?: string;
+  /** License key for pre-session mode, used when there is no session token. */
+  licenseKey?: string;
+}
+
 /** How the client authenticated: server session (`login`) or local file (`loginFromFile`/`activateOffline`). */
 export type SessionKind = "online" | "offline";
 
@@ -313,6 +326,16 @@ export declare class AuthForgeClient {
    * Same cryptographic validation as login, without session mutation or heartbeats.
    */
   validateLicense(licenseKey: string): Promise<ValidateLicenseResult>;
+  /**
+   * Report tampering via `/auth/selfban`: blacklist this HWID/IP and, with a
+   * session, optionally revoke the license. Uses the session token when there
+   * is one, otherwise the license key (pre-session mode, never revokes).
+   * Resolves with the server response. Every failure rejects, network ones as
+   * an `AuthForgeError` (`network_error` / `timeout`); never calls `onFailure`
+   * or `process.exit`. After `loginFromFile()` with no explicit
+   * `licenseKey` / `sessionToken`, rejects with `offline_session`.
+   */
+  selfBan(options?: SelfBanOptions): Promise<Record<string, unknown>>;
   /**
    * Authorize from an offline `.authforge` license file (path or armored text)
    * with no network access. Never starts the grace-period timer or online
