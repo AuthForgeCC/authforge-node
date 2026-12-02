@@ -95,7 +95,8 @@ export type ValidateLicenseResult = ValidateLicenseSuccess | ValidateLicenseFail
  * it), or an SDK code such as `network_error`, `timeout`,
  * `http_error_<status>` (non-JSON error body), `unexpected_response` (a failed
  * check-in whose body is not `{"status":"failed","error":"<code>"}`) or
- * `signature_mismatch`.
+ * `signature_mismatch` (a bad signature, or a signed `/auth/validate`
+ * response whose `hwid` / `licenseKey` are not the ones this client sent).
  */
 export declare class AuthForgeError extends Error {
   constructor(code: string, message?: string, options?: { cause?: unknown });
@@ -298,6 +299,7 @@ export declare class AuthForgeClient {
     onFailure?: ((reason: string, error: Error | null) => void) | null,
     requestTimeout?: number,
     ttlSeconds?: number | null,
+    hwidOverride?: string | null,
   );
 
   readonly appId: string;
@@ -383,8 +385,15 @@ export declare class AuthForgeClient {
    * on an offline session and never contacts the server.
    */
   getSessionKind(): SessionKind | null;
+  /**
+   * The latest decoded signed payload: from the last login (or offline file),
+   * or from the last online check-in, whose payload carries no variables. Read
+   * variables through `getAppVariables()` / `getLicenseVariables()`.
+   */
   getSessionData(): SessionData | null;
+  /** App variables from the last login (or offline file); kept across online check-ins. */
   getAppVariables(): VariableMap | null;
+  /** License variables from the last login (or offline file); kept across online check-ins. */
   getLicenseVariables(): VariableMap | null;
 }
 

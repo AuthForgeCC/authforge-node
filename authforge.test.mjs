@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { generateKeyPairSync, sign as signEd25519 } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -1270,8 +1271,8 @@ async function readSelfServeVectors() {
 }
 
 /**
- * Local HTTP server that records every request (method, path, parsed JSON
- * body) and answers each one with `respond(request)` -> [status, body].
+ * Local HTTP server that records every request (method, path, headers,
+ * parsed JSON body) and answers each one with `respond(request)` -> [status, body].
  */
 async function withRecordingServer(respond, fn) {
   const requests = [];
@@ -1280,7 +1281,7 @@ async function withRecordingServer(respond, fn) {
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8");
-      const request = { method: req.method, path: req.url, body: JSON.parse(raw) };
+      const request = { method: req.method, path: req.url, headers: req.headers, body: JSON.parse(raw) };
       requests.push(request);
       const [status, body] = respond(request);
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -1704,4 +1705,347 @@ test("macOS HWID comes from IOPlatformUUID and is stable", { skip: process.platf
   assert.equal(first, second);
   assert.equal(first, hwidFromMachineId("live-app", machineId));
   assert.notEqual(first, new AuthForgeClient({ ...options, appId: "other-app" }).getHwid());
+});
+
+// ---------------------------------------------------------------------------
+// Signed responses from a mock server that mirrors the real payload shapes
+// ---------------------------------------------------------------------------
+
+const MOCK_LICENSE_KEY = "MOCK-KEY0-0000-0001";
+
+/**
+ * Mock AuthForge API with its own Ed25519 key. `/auth/validate` echoes the
+ * request's nonce, hwid and licenseKey and adds `mock.appVariables` /
+ * `mock.licenseVariables` when set; `/auth/heartbeat` returns only the
+ * refreshed session, as the real endpoints do. `mock.editValidatePayload` /
+ * `mock.editHeartbeatPayload` may return a changed payload, which is then
+ * signed. `mock.requests` records every request.
+ */
+async function withMockAuthForge(fn) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const mock = {
+    publicKey: Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("base64"),
+    appVariables: null,
+    licenseVariables: null,
+    editValidatePayload: (payload) => payload,
+    editHeartbeatPayload: (payload) => payload,
+  };
+  const signed = (payloadObject) => {
+    const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
+    const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
+    return [200, { status: "success", payload, signature, keyId: "mock-key-1" }];
+  };
+  // Token shape of the real server: base64url(JSON claims with exp) + "." + MAC.
+  let issued = 0;
+  const session = (body, licenseKey) => {
+    issued += 1;
+    const expiresIn = Math.floor(Date.now() / 1000) + 3600 + issued;
+    const claims = { appId: body.appId, licenseKey, hwid: body.hwid, exp: expiresIn };
+    return {
+      sessionToken: `${Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")}.mock-mac`,
+      timestamp: new Date().toISOString(),
+      expiresIn,
+      sessionExpiresAt: new Date(expiresIn * 1000).toISOString(),
+    };
+  };
+  const entitlements = { licenseExpiresAt: null, maxHwidSlots: 1, hwidCount: 1 };
+  return withRecordingServer(
+    ({ path: route, body }) => {
+      if (route === "/auth/validate") {
+        return signed(
+          mock.editValidatePayload({
+            ...session(body, body.licenseKey),
+            nonce: body.nonce,
+            requestId: `req-${issued}`,
+            hwid: body.hwid,
+            licenseKey: body.licenseKey,
+            ...entitlements,
+            ...(mock.appVariables ? { appVariables: mock.appVariables } : {}),
+            ...(mock.licenseVariables ? { licenseVariables: mock.licenseVariables } : {}),
+          }),
+        );
+      }
+      if (route === "/auth/heartbeat") {
+        const claims = JSON.parse(Buffer.from(body.sessionToken.split(".")[0], "base64url").toString("utf8"));
+        return signed(
+          mock.editHeartbeatPayload({
+            ...session(body, claims.licenseKey),
+            ...entitlements,
+            nonce: body.nonce,
+          }),
+        );
+      }
+      if (route === "/auth/selfban") {
+        return [200, { status: "success" }];
+      }
+      return [403, { status: "failed", error: "offline_activation_disabled" }];
+    },
+    (apiBaseUrl, requests) => fn(Object.assign(mock, { apiBaseUrl, requests })),
+  );
+}
+
+function mockClient(mock, overrides = {}) {
+  const failures = [];
+  const client = new AuthForgeClient({
+    appId: "mock-app",
+    appSecret: "mock-secret",
+    publicKey: mock.publicKey,
+    hwidOverride: "mock-hwid",
+    onlineHeartbeat: true,
+    heartbeatInterval: 3600,
+    apiBaseUrl: mock.apiBaseUrl,
+    onFailure: (reason, error) => failures.push({ reason, error }),
+    ...overrides,
+  });
+  return { client, failures };
+}
+
+function decodeAppliedPayload(client) {
+  return JSON.parse(Buffer.from(client._rawPayloadB64, "base64").toString("utf8"));
+}
+
+test("an online check-in without variables keeps the variables from login", async () => {
+  await withMockAuthForge(async (mock) => {
+    mock.appVariables = { tier: "pro" };
+    mock.licenseVariables = { plan: "gold" };
+    const { client, failures } = mockClient(mock);
+    try {
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      assert.deepEqual(client.getAppVariables(), { tier: "pro" });
+      assert.deepEqual(client.getLicenseVariables(), { plan: "gold" });
+      const loginToken = client._sessionToken;
+
+      await client._heartbeatTick();
+      assert.deepEqual(failures, []);
+      assert.deepEqual(
+        mock.requests.map((r) => r.path),
+        ["/auth/validate", "/auth/heartbeat"],
+      );
+      // The check-in was applied, and its payload had no variables, hwid or licenseKey.
+      const applied = decodeAppliedPayload(client);
+      assert.notEqual(client._sessionToken, loginToken);
+      assert.equal(applied.sessionToken, client._sessionToken);
+      for (const field of ["appVariables", "licenseVariables", "hwid", "licenseKey"]) {
+        assert.equal(Object.hasOwn(applied, field), false, field);
+      }
+
+      assert.equal(client.isAuthenticated(), true);
+      assert.deepEqual(client.getAppVariables(), { tier: "pro" });
+      assert.deepEqual(client.getLicenseVariables(), { plan: "gold" });
+      const sessionData = client.getSessionData();
+      assert.equal(sessionData.sessionToken, client._sessionToken);
+      assert.equal(sessionData.expiresIn, applied.expiresIn);
+      // The session data is the latest signed payload, so after a check-in it
+      // has no variables; the getters above are the stable way to read them.
+      assert.equal(Object.hasOwn(sessionData, "appVariables"), false);
+      assert.equal(Object.hasOwn(sessionData, "licenseVariables"), false);
+
+      await client._heartbeatTick();
+      assert.deepEqual(failures, []);
+      assert.equal(mock.requests.length, 3);
+      assert.deepEqual(client.getAppVariables(), { tier: "pro" });
+      assert.deepEqual(client.getLicenseVariables(), { plan: "gold" });
+    } finally {
+      client.logout();
+    }
+  });
+});
+
+test("a new login replaces the variables and clears them when the server sends none", async () => {
+  await withMockAuthForge(async (mock) => {
+    mock.appVariables = { tier: "pro" };
+    mock.licenseVariables = { plan: "gold" };
+    const { client, failures } = mockClient(mock);
+    try {
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      await client._heartbeatTick();
+      assert.deepEqual(client.getLicenseVariables(), { plan: "gold" });
+
+      mock.appVariables = { tier: "basic" };
+      mock.licenseVariables = null;
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      assert.deepEqual(client.getAppVariables(), { tier: "basic" });
+      assert.equal(client.getLicenseVariables(), null);
+      assert.equal(Object.hasOwn(client.getSessionData(), "licenseVariables"), false);
+
+      mock.appVariables = null;
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      assert.equal(client.getAppVariables(), null);
+      assert.equal(client.getLicenseVariables(), null);
+      assert.deepEqual(failures, []);
+    } finally {
+      client.logout();
+    }
+  });
+});
+
+test("a check-in payload that carries variables replaces them", async () => {
+  await withMockAuthForge(async (mock) => {
+    mock.appVariables = { tier: "pro" };
+    mock.licenseVariables = { plan: "gold" };
+    mock.editHeartbeatPayload = (payload) => ({ ...payload, licenseVariables: { plan: "silver" } });
+    const { client, failures } = mockClient(mock);
+    try {
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, []);
+      assert.deepEqual(client.getAppVariables(), { tier: "pro" });
+      assert.deepEqual(client.getLicenseVariables(), { plan: "silver" });
+      assert.deepEqual(client.getSessionData().licenseVariables, { plan: "silver" });
+    } finally {
+      client.logout();
+    }
+  });
+});
+
+for (const [label, overrides] of [
+  ["the machine HWID", { hwidOverride: null }],
+  ["hwidOverride", { hwidOverride: "tg:42" }],
+]) {
+  test(`a signed validate response bound to the sent license key and ${label} is accepted`, async () => {
+    await withMockAuthForge(async (mock) => {
+      const { client, failures } = mockClient(mock, overrides);
+      try {
+        assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+        assert.equal(mock.requests[0].body.hwid, client.getHwid());
+        assert.equal(client.getSessionData().hwid, client.getHwid());
+        assert.equal(client.getSessionData().licenseKey, MOCK_LICENSE_KEY);
+        assert.equal((await client.validateLicense(MOCK_LICENSE_KEY)).valid, true);
+        assert.deepEqual(failures, []);
+      } finally {
+        client.logout();
+      }
+    });
+  });
+}
+
+for (const [label, edit] of [
+  ["another hwid", (payload) => ({ ...payload, hwid: "someone-elses-hwid" })],
+  ["another license key", (payload) => ({ ...payload, licenseKey: "SOMEONE-ELSES-KEY" })],
+  ["another hwid and license key", (payload) => ({ ...payload, hwid: "someone-elses-hwid", licenseKey: "SOMEONE-ELSES-KEY" })],
+  ["an hwid differing only in whitespace", (payload) => ({ ...payload, hwid: `${payload.hwid} ` })],
+  ["a license key differing only in case", (payload) => ({ ...payload, licenseKey: payload.licenseKey.toLowerCase() })],
+  ["another hwid and no license key", ({ licenseKey, ...payload }) => ({ ...payload, hwid: "someone-elses-hwid" })],
+  ["another license key and no hwid", ({ hwid, ...payload }) => ({ ...payload, licenseKey: "SOMEONE-ELSES-KEY" })],
+]) {
+  test(`a signed validate response for ${label} is rejected as signature_mismatch`, async () => {
+    await withMockAuthForge(async (mock) => {
+      mock.editValidatePayload = edit;
+      const { client, failures } = mockClient(mock);
+      try {
+        assert.equal(await client.login(MOCK_LICENSE_KEY), false);
+        assert.equal(failures.length, 1);
+        const [{ reason, error }] = failures;
+        assert.equal(reason, "login_failed");
+        assert.ok(error instanceof AuthForgeError);
+        assert.equal(error.code, "signature_mismatch");
+        assert.equal(error.fatal, true);
+        assert.match(error.message, /signed response is for a different device or license/);
+        assert.equal(client.isAuthenticated(), false);
+        assert.equal(client.getSessionData(), null);
+        assert.equal(client._heartbeatTimer, null);
+
+        const result = await client.validateLicense(MOCK_LICENSE_KEY);
+        assert.equal(result.valid, false);
+        assert.equal(result.code, "signature_mismatch");
+        assert.equal(result.error.code, "signature_mismatch");
+        assert.equal(failures.length, 1, "validateLicense never calls onFailure");
+        assert.equal(mock.requests.length, 2, "a rejected response is not retried");
+      } finally {
+        client.logout();
+      }
+    });
+  });
+}
+
+test("with hwidOverride, a signed validate response bound to the machine HWID is rejected", async () => {
+  await withMockAuthForge(async (mock) => {
+    const machineHwid = mockClient(mock, { hwidOverride: null }).client.getHwid();
+    mock.editValidatePayload = (payload) => ({ ...payload, hwid: machineHwid });
+    const { client, failures } = mockClient(mock, { hwidOverride: "tg:42" });
+    try {
+      assert.equal(await client.login(MOCK_LICENSE_KEY), false);
+      assert.equal(mock.requests[0].body.hwid, "tg:42");
+      assert.deepEqual(
+        failures.map((f) => [f.reason, f.error.code]),
+        [["login_failed", "signature_mismatch"]],
+      );
+    } finally {
+      client.logout();
+    }
+  });
+});
+
+for (const [label, edit] of [
+  ["neither hwid nor licenseKey", ({ hwid, licenseKey, ...payload }) => payload],
+  ["no hwid", ({ hwid, ...payload }) => payload],
+  ["no licenseKey", ({ licenseKey, ...payload }) => payload],
+  ["a non-string hwid and licenseKey", (payload) => ({ ...payload, hwid: null, licenseKey: 7 })],
+]) {
+  test(`a signed validate response with ${label} is accepted`, async () => {
+    await withMockAuthForge(async (mock) => {
+      mock.appVariables = { tier: "pro" };
+      mock.editValidatePayload = edit;
+      const { client, failures } = mockClient(mock);
+      try {
+        assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+        assert.equal(client.isAuthenticated(), true);
+        assert.deepEqual(client.getAppVariables(), { tier: "pro" });
+        assert.equal((await client.validateLicense(MOCK_LICENSE_KEY)).valid, true);
+        assert.deepEqual(failures, []);
+      } finally {
+        client.logout();
+      }
+    });
+  });
+}
+
+test("every API request carries the X-AuthForge-SDK header with the package version", async () => {
+  const pkg = JSON.parse(await readFile(path.join(here, "package.json"), "utf8"));
+  await withMockAuthForge(async (mock) => {
+    const { client, failures } = mockClient(mock);
+    try {
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      await client._heartbeatTick();
+      assert.equal((await client.validateLicense(MOCK_LICENSE_KEY)).valid, true);
+      await client.selfBan({ revokeLicense: false });
+      client.logout();
+      await client.selfBan({ licenseKey: MOCK_LICENSE_KEY });
+      await assert.rejects(client.activateOffline(MOCK_LICENSE_KEY), { code: "offline_activation_disabled" });
+      assert.deepEqual(failures, []);
+    } finally {
+      client.logout();
+    }
+    assert.deepEqual(
+      mock.requests.map((r) => r.path),
+      ["/auth/validate", "/auth/heartbeat", "/auth/validate", "/auth/selfban", "/auth/selfban", "/auth/offline/activate"],
+    );
+    // Both self-ban modes: with the session token, then with the license key.
+    assert.equal("sessionToken" in mock.requests[3].body, true);
+    assert.equal("sessionToken" in mock.requests[4].body, false);
+    for (const request of mock.requests) {
+      assert.equal(request.headers["x-authforge-sdk"], `authforge-node/${pkg.version}`, request.path);
+    }
+  });
+});
+
+test("a retried request carries the X-AuthForge-SDK header too", async () => {
+  let calls = 0;
+  await withRecordingServer(
+    () => {
+      calls += 1;
+      return calls === 1
+        ? [429, { status: "failed", error: "rate_limited" }]
+        : [401, { status: "failed", error: "invalid_key" }];
+    },
+    async (apiBaseUrl, requests) => {
+      const { client } = mockClient({ apiBaseUrl, publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+      client._sleep = async () => {};
+      assert.equal((await client.validateLicense(MOCK_LICENSE_KEY)).valid, false);
+      assert.equal(requests.length, 2);
+      for (const request of requests) {
+        assert.match(request.headers["x-authforge-sdk"], /^authforge-node\/\d+\.\d+\.\d+$/);
+      }
+    },
+  );
 });

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.1
+
+### Fixes
+
+- **App and license variables no longer disappear after the first online check-in.** With `onlineHeartbeat: true`, `getAppVariables()` and `getLicenseVariables()` returned `null` once the first check-in succeeded (15 minutes after login by default): a check-in response carries no variables, and the SDK replaced the stored ones with nothing. Apps that gate tiers or features on variables silently dropped paying users to their default tier, or threw when reading a property of `null`. The variables from `login()` are now kept until the next `login()` or `logout()`. A new `login()` still replaces them, and clears them when the server sends none. `getSessionData()` is unchanged: it holds the latest signed payload, which after a check-in has no variables. Apps on the default grace period were not affected.
+- **A signed response issued for another device or license is rejected.** `login()` and `validateLicense()` verified the signature and nonce of a `/auth/validate` response, but not who the response was issued to. A proxy between the app and AuthForge could forward every user's request under one purchased license, and each app accepted the answer on any machine. The SDK now requires the `hwid` and `licenseKey` in the signed response to equal the ones it sent (`hwidOverride` included) and otherwise fails as it does for a bad signature: `login()` reports `login_failed` with `error.code` `signature_mismatch`, `validateLicense()` returns `code: "signature_mismatch"`. AuthForge echoes both values in every validate response, so nothing changes for apps that talk to it directly. A response without the two fields is accepted as before.
+- **Typings: `hwidOverride` as the tenth positional constructor argument.** The runtime accepted it but `authforge.d.ts` did not declare it, so TypeScript rejected the call (`TS2554`). The options-object constructor was not affected.
+
+### Added
+
+- Every request to the AuthForge API carries an `X-AuthForge-SDK: authforge-node/<version>` header, so the SDK build can be identified when diagnosing a problem. Request bodies are unchanged.
+
+### Docs
+
+- README: the offline license file example used a `#` comment inside a JavaScript block.
+
 ## 2.0.0
 
 ### Breaking

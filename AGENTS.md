@@ -160,6 +160,8 @@ Notes:
 - `/auth/heartbeat` returns `hwid_mismatch` when the HWID is no longer bound to the license (for example after an HWID reset) and `blocked` when the HWID/IP is blacklisted or not whitelisted.
 - `app_burn_cap_reached` means the app's configured credit burn cap is hit; `revoke_requires_session` means a pre-session self-ban tried to revoke a license (only session-authenticated self-ban can revoke).
 - `session_expired` is also raised locally when the grace period (session TTL) runs out.
+- `signature_mismatch` (SDK code) is raised for a bad signature and for a signed `/auth/validate` response whose `hwid` or `licenseKey` is not the one the SDK sent.
+- Online check-ins keep the app and license variables from `login()`; only a new `login()` replaces them.
 
 Heartbeat failure classification (`AuthForgeError.transient` / `isTransientError()`):
 - **Definitive** (allowlist, exported as `definitiveErrorCodes`): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch`, plus the self-serve activation codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`. The SDK clears the stored session and stops check-ins before calling `onFailure`.

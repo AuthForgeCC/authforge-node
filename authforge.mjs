@@ -236,7 +236,10 @@ const ACTIVATION_REQUEST_VERSION = 1;
 const ACTIVATION_REQUEST_TYP = "authforge-activation-request";
 const BEGIN_ACTIVATION_REQUEST = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 const END_ACTIVATION_REQUEST = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-const SDK_TAG = "node/2.0.0";
+const SDK_TAG = "node/2.0.1";
+// Sent on every API request so the server can tell SDK builds apart.
+const SDK_HEADER_NAME = "X-AuthForge-SDK";
+const SDK_HEADER_VALUE = `authforge-${SDK_TAG}`;
 const MAX_REQUEST_HWID = 256;
 const MAX_REQUEST_MACHINE_NAME = 128;
 const MAX_REQUEST_OS = 64;
@@ -534,6 +537,7 @@ function postJson(urlText, body, timeoutSeconds) {
     headers: {
       "Content-Type": "application/json",
       "Content-Length": Buffer.byteLength(payload),
+      [SDK_HEADER_NAME]: SDK_HEADER_VALUE,
     },
     timeout: timeoutSeconds * 1000,
   };
@@ -1312,7 +1316,10 @@ export class AuthForgeClient {
     // Network failures surface once, as login_failed / network_error.
     const responseObject = await this._postJson("/auth/validate", body);
     const expectedNonce = String(body.nonce ?? "").trim();
-    this._applySignedResponse(responseObject, expectedNonce, licenseKey, "validate");
+    this._applySignedResponse(responseObject, expectedNonce, licenseKey, "validate", {
+      hwid: body.hwid,
+      licenseKey: body.licenseKey,
+    });
   }
 
   /**
@@ -1337,7 +1344,10 @@ export class AuthForgeClient {
       }
       const responseObject = await this._postJson("/auth/validate", body);
       const expectedNonce = String(body.nonce ?? "").trim();
-      const parsed = this._parseValidateSuccess(responseObject, expectedNonce);
+      const parsed = this._parseValidateSuccess(responseObject, expectedNonce, {
+        hwid: body.hwid,
+        licenseKey: body.licenseKey,
+      });
       return {
         valid: true,
         sessionToken: parsed.sessionToken,
@@ -1354,11 +1364,21 @@ export class AuthForgeClient {
       };
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      return { valid: false, code: err.message, error: err };
+      // A binding mismatch explains itself in the message; `code` stays bare.
+      const code = err instanceof AuthForgeError && err.code === "signature_mismatch" ? err.code : err.message;
+      return { valid: false, code, error: err };
     }
   }
 
-  _parseValidateSuccess(responseObject, expectedNonce) {
+  /**
+   * `binding` is the `{ hwid, licenseKey }` sent in a validate request. The
+   * server echoes both into the signed payload; a response naming another
+   * device or license is a valid signature relayed from someone else's
+   * session, so it fails as `signature_mismatch`. Each field is enforced only
+   * when the payload carries it as a string (check-ins and older servers
+   * send neither).
+   */
+  _parseValidateSuccess(responseObject, expectedNonce, binding = null) {
     if (!this._isSuccessStatus(responseObject?.status)) {
       throw new AuthForgeError(this._extractServerError(responseObject));
     }
@@ -1373,6 +1393,17 @@ export class AuthForgeClient {
     }
 
     this._verifySignature(rawPayloadB64, signature);
+
+    if (binding !== null) {
+      for (const field of ["hwid", "licenseKey"]) {
+        if (typeof payloadObject[field] === "string" && payloadObject[field] !== binding[field]) {
+          throw new AuthForgeError(
+            "signature_mismatch",
+            "signature_mismatch: signed response is for a different device or license",
+          );
+        }
+      }
+    }
 
     const sessionToken = String(payloadObject.sessionToken ?? "").trim();
     if (!sessionToken) {
@@ -1428,9 +1459,8 @@ export class AuthForgeClient {
     };
   }
 
-  _applySignedResponse(responseObject, expectedNonce, licenseKey, context = "validate") {
-    const parsed = this._parseValidateSuccess(responseObject, expectedNonce);
-    void context;
+  _applySignedResponse(responseObject, expectedNonce, licenseKey, context = "validate", binding = null) {
+    const parsed = this._parseValidateSuccess(responseObject, expectedNonce, binding);
 
     if (licenseKey !== null) {
       this._licenseKey = licenseKey;
@@ -1443,8 +1473,19 @@ export class AuthForgeClient {
     this._signature = parsed.signature;
     this._keyId = parsed.keyId;
     this._sessionData = parsed.sessionData;
-    this._appVariables = parsed.appVariables;
-    this._licenseVariables = parsed.licenseVariables;
+    if (context === "heartbeat") {
+      // A check-in payload carries no variables. Keep the ones login stored
+      // unless the server resends them.
+      if (Object.hasOwn(parsed.sessionData, "appVariables")) {
+        this._appVariables = parsed.appVariables;
+      }
+      if (Object.hasOwn(parsed.sessionData, "licenseVariables")) {
+        this._licenseVariables = parsed.licenseVariables;
+      }
+    } else {
+      this._appVariables = parsed.appVariables;
+      this._licenseVariables = parsed.licenseVariables;
+    }
     this._authenticated = true;
   }
 
