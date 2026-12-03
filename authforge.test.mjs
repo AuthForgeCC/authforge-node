@@ -1512,6 +1512,49 @@ test("a heartbeatInterval of at least half the session TTL warns once at constru
   );
 });
 
+for (const [label, lost] of [
+  ["lost (the connection closed without an answer)", "drop"],
+  ["cut off before its end", ["truncate", 200, { status: "success", payload: "x".repeat(64), signature: "y" }]],
+]) {
+  test(`a request whose response was ${label} is retried once with a fresh nonce, and the answer is checked against it`, async () => {
+    const signer = sessionSigner();
+    let seen = 0;
+    await withRecordingServer(
+      (request) => {
+        seen += 1;
+        return seen === 1 ? lost : signer.answer(request);
+      },
+      async (apiBaseUrl, requests) => {
+        const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+        const sleeps = [];
+        client._sleep = async (seconds) => {
+          sleeps.push(seconds);
+        };
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        assert.deepEqual(paths(requests), ["/auth/validate", "/auth/validate"]);
+        assert.notEqual(requests[1].body.nonce, requests[0].body.nonce);
+        assert.equal(client._lastNonce, requests[1].body.nonce);
+        assert.deepEqual(sleeps, [2]);
+        assert.deepEqual(failures, []);
+      },
+    );
+  });
+}
+
+test("a request that gets no response twice fails with network_error after two attempts, each with its own nonce", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    () => "drop",
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), false);
+      assert.deepEqual(failures, [["login_failed", "network_error"]]);
+      assert.equal(requests.length, 2);
+      assert.notEqual(requests[1].body.nonce, requests[0].body.nonce);
+    },
+  );
+});
+
 test("a non-finite heartbeatInterval is refused", () => {
   for (const heartbeatInterval of [Number.NaN, Number.POSITIVE_INFINITY, "soon"]) {
     assert.throws(
@@ -1898,6 +1941,12 @@ async function readSelfServeVectors() {
  * Local HTTP server that records every request (method, path, headers,
  * parsed JSON body) and answers each one with `respond(request)` -> [status, body].
  */
+/**
+ * A server that records each request and answers with `respond(request)`:
+ * `[status, body]`, `"drop"` (the request is read, then the connection
+ * closes without an answer) or `["truncate", status, body]` (the headers and
+ * half the body, then the connection closes).
+ */
 async function withRecordingServer(respond, fn) {
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -1907,7 +1956,18 @@ async function withRecordingServer(respond, fn) {
       const raw = Buffer.concat(chunks).toString("utf8");
       const request = { method: req.method, path: req.url, headers: req.headers, body: JSON.parse(raw) };
       requests.push(request);
-      const [status, body] = await respond(request);
+      const answer = await respond(request);
+      if (answer === "drop") {
+        req.socket.end();
+        return;
+      }
+      if (answer[0] === "truncate") {
+        const text = JSON.stringify(answer[2]);
+        res.writeHead(answer[1], { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(text) });
+        res.write(text.slice(0, Math.floor(text.length / 2)), () => req.socket.end());
+        return;
+      }
+      const [status, body] = answer;
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(typeof body === "string" ? body : JSON.stringify(body));
     });

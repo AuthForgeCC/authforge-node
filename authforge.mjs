@@ -567,8 +567,23 @@ function postJson(urlText, body, timeoutSeconds) {
   return new Promise((resolve, reject) => {
     const request = transport.request(options, (response) => {
       const chunks = [];
+      // A connection that closes before the body is complete is a lost
+      // response, not an answer: it rejects like a refused connection, so it
+      // is retried instead of parsed. (Before, it never settled: no 'end' and
+      // no request 'error' follow a response that was cut off.)
+      const incomplete = () => reject(new Error("connection closed before the response was complete"));
       response.on("data", (chunk) => chunks.push(chunk));
+      response.on("error", (error) => reject(error));
+      response.on("close", () => {
+        if (!response.complete) {
+          incomplete();
+        }
+      });
       response.on("end", () => {
+        if (!response.complete) {
+          incomplete();
+          return;
+        }
         const raw = Buffer.concat(chunks).toString("utf8");
         resolve({ statusCode: response.statusCode ?? 0, raw });
       });
@@ -1756,21 +1771,32 @@ export class AuthForgeClient {
 
   // Throws on every failure and never calls onFailure: each caller reports
   // a failure once, in its own way.
+  //
+  // Every attempt after the first (the transport retry and the rate-limit
+  // retries) carries a fresh nonce: the server records a nonce when it reads
+  // the request, so resending one whose response was lost would be refused
+  // as a replay. After a response, `data` holds the body that produced it,
+  // so the caller checks the response against that attempt's nonce. Only a
+  // request that got no HTTP response (refused, reset, closed before the
+  // response was complete, timed out) is retried, once; any HTTP response is
+  // final except a rate limit.
   async _postJson(path, data) {
     const url = `${this.apiBaseUrl}${path}`;
     const body = { ...data };
+    const hasNonce = Object.hasOwn(body, "nonce");
+    let attempts = 0;
     let rateAttempt = 0;
 
     while (true) {
-      if (rateAttempt > 0 && Object.hasOwn(body, "nonce")) {
-        body.nonce = this._generateNonce();
-      }
-
       let networkAttempt = 0;
       let parsedResponse = null;
       let lastStatusCode = 0;
 
       while (true) {
+        if (attempts > 0 && hasNonce) {
+          body.nonce = this._generateNonce();
+        }
+        attempts += 1;
         let statusCode = 0;
         let raw = "";
         try {
