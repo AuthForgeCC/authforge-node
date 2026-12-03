@@ -2376,6 +2376,199 @@ test("HWID v2 helpers match hwid_vectors.json", async () => {
 test("HWID override still bypasses machine id derivation", () => {
   const client = new AuthForgeClient({ appId: "app-id", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride: "  tg:42  " });
   assert.equal(client.getHwid(), "tg:42");
+  assert.equal(client.getHwidSource(), "override");
+});
+
+const MACHINE_GUID = "1B2C3D4E-5F60-4A7B-8C9D-0E1F2A3B4C5D";
+const REG_OUTPUT = `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    ${MACHINE_GUID}\r\n\r\n`;
+const IOREG_OUTPUT = `+-o J314sAP  <class IOPlatformExpertDevice>\n    {\n      "IOPlatformUUID" = "${MACHINE_GUID}"\n    }\n`;
+const commandAnswer = (stdout) => ({ error: null, status: 0, signal: null, stdout });
+const commandError = (code) => ({ error: Object.assign(new Error(`spawnSync ${code}`), { code }), status: null, signal: code === "ETIMEDOUT" ? "SIGTERM" : null, stdout: "" });
+
+/**
+ * A client on a pretend machine: the platform, the machine id files and the
+ * answers of each machine id command run, in order. Records what it read
+ * and ran, and the warnings written at construction.
+ */
+function fakeMachineClient(t, { platform, files = {}, commands = [], regExe = "C:\\Windows\\System32\\reg.exe", hwidOverride } = {}) {
+  const calls = [];
+  const warn = t.mock.method(console, "warn", () => {});
+  class FakeMachineClient extends AuthForgeClient {
+    _machineIdPlatform() {
+      return platform;
+    }
+    _readMachineIdFile(file) {
+      calls.push(["read", file]);
+      if (Object.hasOwn(files, file)) {
+        return files[file];
+      }
+      throw Object.assign(new Error(`ENOENT: no such file or directory, open '${file}'`), { code: "ENOENT" });
+    }
+    _regExePath() {
+      return regExe;
+    }
+    _runMachineIdCommand(file, args, timeoutMs) {
+      calls.push(["run", file, timeoutMs]);
+      assert.ok(commands.length > 0, "an unexpected command run");
+      return commands.shift();
+    }
+  }
+  const client = new FakeMachineClient({ appId: "hwid-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride });
+  const warnings = warn.mock.calls.map((call) => call.arguments[0]);
+  warn.mock.restore();
+  return { client, calls, warnings, leftover: commands };
+}
+
+const REG = "C:\\Windows\\System32\\reg.exe";
+const machineIdHwid = hwidFromMachineId("hwid-app", MACHINE_GUID.toLowerCase());
+const fallbackWarning = (reason) => `AuthForge: could not read the OS machine id (${reason}); using the legacy fingerprint as the HWID`;
+
+test("Windows: the HWID comes from MachineGuid through reg.exe, with no warning", (t) => {
+  const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", commands: [commandAnswer(REG_OUTPUT)] });
+  assert.equal(client.getHwidSource(), "machine-id");
+  assert.equal(client.getHwid(), machineIdHwid);
+  assert.deepEqual(calls, [["run", REG, 2000]]);
+  assert.deepEqual(warnings, []);
+});
+
+for (const first of ["ETIMEDOUT", "ENOENT", "EACCES"]) {
+  test(`a machine id command that fails with ${first} is run once more with 5 s before any fallback`, (t) => {
+    const { client, calls, warnings } = fakeMachineClient(t, {
+      platform: "win32",
+      commands: [commandError(first), commandAnswer(REG_OUTPUT)],
+    });
+    assert.equal(client.getHwidSource(), "machine-id");
+    assert.equal(client.getHwid(), machineIdHwid);
+    assert.deepEqual(calls, [["run", REG, 2000], ["run", REG, 5000]]);
+    assert.deepEqual(warnings, []);
+  });
+}
+
+for (const [label, commands, reason, runs] of [
+  ["times out twice", [commandError("ETIMEDOUT"), commandError("ETIMEDOUT")], "reg.exe did not answer within 5 s", 2],
+  ["cannot start twice", [commandError("EACCES"), commandError("EACCES")], "reg.exe could not start (EACCES)", 2],
+  ["exits with an error (not retried)", [{ error: null, status: 1, signal: null, stdout: "" }], "reg.exe exited with status 1", 1],
+  ["prints no MachineGuid (not retried)", [commandAnswer("ERROR: The system was unable to find the specified registry key or value.\r\n")], "reg.exe printed no usable machine id", 1],
+]) {
+  test(`Windows: when reg.exe ${label}, the HWID is the legacy fingerprint and a warning names the reason`, (t) => {
+    const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", commands });
+    assert.equal(client.getHwidSource(), "legacy");
+    assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", `legacy:${client._legacyFingerprint()}`));
+    assert.equal(calls.length, runs);
+    assert.deepEqual(warnings, [fallbackWarning(reason)]);
+  });
+}
+
+test("Windows: without reg.exe nothing is run and the warning says reg.exe was not found", (t) => {
+  const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", regExe: null });
+  assert.equal(client.getHwidSource(), "legacy");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(warnings, [fallbackWarning("reg.exe not found")]);
+});
+
+test("macOS: ioreg by absolute path, with the same retry before any fallback", (t) => {
+  const { client, calls, warnings } = fakeMachineClient(t, {
+    platform: "darwin",
+    commands: [commandError("ETIMEDOUT"), commandAnswer(IOREG_OUTPUT)],
+  });
+  assert.equal(client.getHwidSource(), "machine-id");
+  assert.equal(client.getHwid(), machineIdHwid);
+  assert.deepEqual(calls, [["run", "/usr/sbin/ioreg", 2000], ["run", "/usr/sbin/ioreg", 5000]]);
+  assert.deepEqual(warnings, []);
+});
+
+test("Linux: /etc/machine-id, then /var/lib/dbus/machine-id; with neither, the warning names both", (t) => {
+  const machineId = "0123456789abcdef0123456789abcdef";
+  {
+    const { client, calls, warnings } = fakeMachineClient(t, {
+      platform: "linux",
+      files: { "/var/lib/dbus/machine-id": `${machineId}\n` },
+    });
+    assert.equal(client.getHwidSource(), "machine-id");
+    assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", machineId));
+    assert.deepEqual(calls, [["read", "/etc/machine-id"], ["read", "/var/lib/dbus/machine-id"]]);
+    assert.deepEqual(warnings, []);
+  }
+  {
+    const { client, warnings } = fakeMachineClient(t, { platform: "linux", files: { "/etc/machine-id": "\n" } });
+    assert.equal(client.getHwidSource(), "legacy");
+    assert.deepEqual(warnings, [
+      fallbackWarning("/etc/machine-id: not a machine id; /var/lib/dbus/machine-id: missing"),
+    ]);
+  }
+});
+
+test("a platform without a machine id source falls back with a warning; an override reads nothing", (t) => {
+  {
+    const { client, warnings } = fakeMachineClient(t, { platform: "freebsd" });
+    assert.equal(client.getHwidSource(), "legacy");
+    assert.deepEqual(warnings, [fallbackWarning("no machine id source on freebsd")]);
+  }
+  {
+    const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", hwidOverride: "seat-7" });
+    assert.equal(client.getHwidSource(), "override");
+    assert.equal(client.getHwid(), "seat-7");
+    assert.deepEqual(calls, []);
+    assert.deepEqual(warnings, []);
+  }
+});
+
+test("reg.exe is taken from C:\\Windows whenever it is there, whatever SystemRoot says", (t) => {
+  const saved = process.env.SystemRoot;
+  t.after(() => {
+    if (saved === undefined) {
+      delete process.env.SystemRoot;
+    } else {
+      process.env.SystemRoot = saved;
+    }
+  });
+  const regExePath = (existing, systemRoot) => {
+    if (systemRoot === undefined) {
+      delete process.env.SystemRoot;
+    } else {
+      process.env.SystemRoot = systemRoot;
+    }
+    class Probe extends AuthForgeClient {
+      _fileExists(file) {
+        return existing.includes(file);
+      }
+    }
+    const probe = new Probe({ appId: "a", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride: "h" });
+    return probe._regExePath();
+  };
+  // A launcher pointing SystemRoot at a folder with a stand-in reg.exe.
+  assert.equal(regExePath([REG, "D:\\fake\\System32\\reg.exe"], "D:\\fake"), REG);
+  // Windows installed on another drive.
+  assert.equal(regExePath(["D:\\Windows\\System32\\reg.exe"], "D:\\Windows"), "D:\\Windows\\System32\\reg.exe");
+  // Only an absolute SystemRoot with a drive letter is used.
+  assert.equal(regExePath(["fake\\System32\\reg.exe"], "fake"), null);
+  assert.equal(regExePath(["\\fake\\System32\\reg.exe"], "\\fake"), null);
+  assert.equal(regExePath([], undefined), null);
+});
+
+test("live: the HWID on this machine comes from the OS machine id, not the fallback", { skip: !["win32", "linux", "darwin"].includes(process.platform) }, async (t) => {
+  if (process.platform === "linux") {
+    const ids = [];
+    for (const file of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+      ids.push(normalizeMachineId(await readFile(file, "utf8").catch(() => null)));
+    }
+    const machineId = ids.find(Boolean);
+    if (!machineId) {
+      t.skip("no machine id file on this Linux machine");
+      return;
+    }
+    const client = new AuthForgeClient({ appId: "live-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+    assert.equal(client.getHwidSource(), "machine-id");
+    assert.equal(client.getHwid(), hwidFromMachineId("live-app", machineId));
+    return;
+  }
+  const client = new AuthForgeClient({ appId: "live-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+  assert.equal(client.getHwidSource(), "machine-id");
+  if (process.platform === "win32") {
+    const { execFileSync } = await import("node:child_process");
+    const output = execFileSync("C:\\Windows\\System32\\reg.exe", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"], { encoding: "utf8" });
+    assert.equal(client.getHwid(), hwidFromMachineId("live-app", normalizeMachineId(parseRegQueryMachineGuid(output))));
+  }
 });
 
 test("macOS HWID comes from IOPlatformUUID and is stable", { skip: process.platform !== "darwin" }, async () => {

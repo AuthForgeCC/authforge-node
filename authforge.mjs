@@ -1,11 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, win32 as win32Path } from "node:path";
 import { performance } from "node:perf_hooks";
 import { clearInterval as clearIntervalTimer, setInterval as setIntervalTimer } from "node:timers";
 
@@ -607,7 +607,15 @@ function postJson(urlText, body, timeoutSeconds) {
 // Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
 const HWID_V2_PREFIX = "authforge-hwid-v2|";
 const MACHINE_ID_COMMAND_TIMEOUT_MS = 2000;
+// A machine id command that could not start or did not answer in time runs
+// once more with this deadline before the SDK falls back to the legacy
+// fingerprint (a slow start at logon, an antivirus scan of the new process).
+const MACHINE_ID_RETRY_TIMEOUT_MS = 5000;
 const LINUX_MACHINE_ID_PATHS = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
+const MACOS_IOREG = "/usr/sbin/ioreg";
+// Where reg.exe is on every standard Windows install. See _regExePath().
+const WINDOWS_REG_EXE = "C:\\Windows\\System32\\reg.exe";
+const REG_QUERY_MACHINE_GUID = ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"];
 
 /**
  * Derive the HWID from an already-normalized machine id (or a `legacy:` fallback id).
@@ -658,44 +666,18 @@ export function parseRegQueryMachineGuid(output) {
   return null;
 }
 
-function runMachineIdCommand(file, args) {
-  try {
-    return execFileSync(file, args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: MACHINE_ID_COMMAND_TIMEOUT_MS,
-      windowsHide: true,
-    });
-  } catch {
-    return null;
+/** Why a machine id command gave no output: for the fallback warning. */
+function describeCommandFailure(name, result) {
+  if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      return `${name} did not answer within ${MACHINE_ID_RETRY_TIMEOUT_MS / 1000} s`;
+    }
+    return `${name} could not start (${result.error.code ?? result.error.message})`;
   }
-}
-
-function readOsMachineId() {
-  try {
-    if (process.platform === "darwin") {
-      return normalizeMachineId(parseIoregPlatformUuid(runMachineIdCommand("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"])));
-    }
-    if (process.platform === "linux") {
-      for (const file of LINUX_MACHINE_ID_PATHS) {
-        try {
-          const id = normalizeMachineId(readFileSync(file, "utf8"));
-          if (id) return id;
-        } catch {
-          // missing or unreadable: try the next source
-        }
-      }
-      return null;
-    }
-    if (process.platform === "win32") {
-      const regExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
-      const output = runMachineIdCommand(regExe, ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"]);
-      return normalizeMachineId(parseRegQueryMachineGuid(output));
-    }
-  } catch {
-    // fall through to the legacy fingerprint
+  if (result.signal) {
+    return `${name} was stopped by ${result.signal}`;
   }
-  return null;
+  return `${name} exited with status ${result.status}`;
 }
 
 export class AuthForgeClient {
@@ -834,6 +816,8 @@ export class AuthForgeClient {
     // { reason, code, error } of the last failure reported with a reason;
     // see getLastFailure().
     this._lastFailure = null;
+    // Sets _hwidSource too; see getHwidSource().
+    this._hwidSource = null;
     this._hwid = this._resolveHwid(hwidOverride);
   }
 
@@ -911,6 +895,16 @@ export class AuthForgeClient {
    */
   getHwid() {
     return this._hwid;
+  }
+
+  /**
+   * Where the HWID in use comes from: `"machine-id"` (the OS machine id),
+   * `"legacy"` (the pre-2.0 fingerprint, used only when the machine id could
+   * not be read; a warning on stderr at construction said why) or
+   * `"override"` (`hwidOverride`).
+   */
+  getHwidSource() {
+    return this._hwidSource;
   }
 
   /**
@@ -1860,9 +1854,145 @@ export class AuthForgeClient {
     return parsed;
   }
 
+  /** This machine's HWID, ignoring `hwidOverride`. */
   _getHwid() {
-    const machineId = readOsMachineId() ?? `legacy:${this._legacyFingerprint()}`;
-    return hwidFromMachineId(this.appId, machineId);
+    return this._machineHwid().hwid;
+  }
+
+  /**
+   * This machine's HWID with its source: the OS machine id, or the legacy
+   * fingerprint (and the reason) when the machine id cannot be read.
+   */
+  _machineHwid() {
+    const { machineId, reason } = this._readMachineId();
+    if (machineId !== null) {
+      return { hwid: hwidFromMachineId(this.appId, machineId), source: "machine-id", reason: null };
+    }
+    return {
+      hwid: hwidFromMachineId(this.appId, `legacy:${this._legacyFingerprint()}`),
+      source: "legacy",
+      reason,
+    };
+  }
+
+  /**
+   * The OS machine id, normalized: `{ machineId, reason }`, with `machineId`
+   * `null` and `reason` saying why when it cannot be read. Linux reads
+   * /etc/machine-id (then /var/lib/dbus/machine-id), Windows asks reg.exe
+   * for MachineGuid and macOS asks ioreg for IOPlatformUUID.
+   */
+  _readMachineId() {
+    const platform = this._machineIdPlatform();
+    try {
+      if (platform === "linux") {
+        return this._readLinuxMachineId();
+      }
+      if (platform === "win32") {
+        const regExe = this._regExePath();
+        if (regExe === null) {
+          return { machineId: null, reason: "reg.exe not found" };
+        }
+        return this._machineIdFromCommand("reg.exe", regExe, REG_QUERY_MACHINE_GUID, parseRegQueryMachineGuid);
+      }
+      if (platform === "darwin") {
+        return this._machineIdFromCommand(
+          "ioreg",
+          MACOS_IOREG,
+          ["-rd1", "-c", "IOPlatformExpertDevice"],
+          parseIoregPlatformUuid,
+        );
+      }
+      return { machineId: null, reason: `no machine id source on ${platform}` };
+    } catch (error) {
+      return { machineId: null, reason: `unexpected error: ${error?.message ?? error}` };
+    }
+  }
+
+  _readLinuxMachineId() {
+    const problems = [];
+    for (const file of LINUX_MACHINE_ID_PATHS) {
+      let text;
+      try {
+        text = this._readMachineIdFile(file);
+      } catch (error) {
+        problems.push(`${file}: ${error?.code === "ENOENT" ? "missing" : (error?.code ?? "unreadable")}`);
+        continue;
+      }
+      const machineId = normalizeMachineId(text);
+      if (machineId) {
+        return { machineId, reason: null };
+      }
+      problems.push(`${file}: not a machine id`);
+    }
+    return { machineId: null, reason: problems.join("; ") };
+  }
+
+  /**
+   * Run a machine id command (absolute path, no shell, no window) with a
+   * 2 s deadline; when it could not start or did not answer in time, run it
+   * once more with 5 s before giving up. A command that ran and failed is
+   * not retried.
+   */
+  _machineIdFromCommand(name, file, args, parse) {
+    let result = this._runMachineIdCommand(file, args, MACHINE_ID_COMMAND_TIMEOUT_MS);
+    if (result.error) {
+      result = this._runMachineIdCommand(file, args, MACHINE_ID_RETRY_TIMEOUT_MS);
+    }
+    if (result.error || result.status !== 0) {
+      return { machineId: null, reason: describeCommandFailure(name, result) };
+    }
+    const machineId = normalizeMachineId(parse(result.stdout));
+    if (machineId === null) {
+      return { machineId: null, reason: `${name} printed no usable machine id` };
+    }
+    return { machineId, reason: null };
+  }
+
+  _runMachineIdCommand(file, args, timeoutMs) {
+    const result = spawnSync(file, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    return { error: result.error ?? null, status: result.status, signal: result.signal, stdout: result.stdout ?? "" };
+  }
+
+  _machineIdPlatform() {
+    return process.platform;
+  }
+
+  _readMachineIdFile(file) {
+    return readFileSync(file, "utf8");
+  }
+
+  _fileExists(file) {
+    return existsSync(file);
+  }
+
+  /**
+   * reg.exe by absolute path, or `null`. The standard location is used
+   * whenever it exists, so the SystemRoot environment variable, which a
+   * launcher can point at a folder holding a stand-in reg.exe that prints a
+   * chosen MachineGuid, does not choose the HWID (audit SDK-CPP-CTOR-1).
+   * Node has no registry API and no way to ask Windows for its system
+   * folder without a native module, so SystemRoot is read only when Windows
+   * is not in C:\Windows, and only as an absolute path with a drive letter;
+   * such a machine got its HWID through SystemRoot in 2.0.1 too, so it keeps
+   * the same one.
+   */
+  _regExePath() {
+    if (this._fileExists(WINDOWS_REG_EXE)) {
+      return WINDOWS_REG_EXE;
+    }
+    const systemRoot = process.env.SystemRoot;
+    if (typeof systemRoot === "string" && /^[A-Za-z]:[\\/]/.test(systemRoot)) {
+      const candidate = win32Path.join(systemRoot, "System32", "reg.exe");
+      if (this._fileExists(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
@@ -1878,10 +2008,16 @@ export class AuthForgeClient {
     if (typeof hwidOverride === "string") {
       const trimmed = hwidOverride.trim();
       if (trimmed) {
+        this._hwidSource = "override";
         return trimmed;
       }
     }
-    return this._getHwid();
+    const { hwid, source, reason } = this._machineHwid();
+    this._hwidSource = source;
+    if (source === "legacy") {
+      console.warn(`AuthForge: could not read the OS machine id (${reason}); using the legacy fingerprint as the HWID`);
+    }
+    return hwid;
   }
 
   _safeMacAddress() {
