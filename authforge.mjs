@@ -17,6 +17,9 @@ const NETWORK_RETRY_DELAY = 2;
 const DEFAULT_SESSION_TTL_SECONDS = 86400;
 const MIN_SESSION_TTL_SECONDS = 3600;
 const MAX_SESSION_TTL_SECONDS = 604800;
+// Plain http is accepted only for a server on this machine (tests, a local
+// fake server); everything else must be https.
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "::1", "localhost"]);
 const KNOWN_SERVER_ERRORS = new Set([
   "invalid_app",
   "invalid_key",
@@ -133,6 +136,26 @@ function sleepSeconds(seconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, seconds * 1000);
   });
+}
+
+/**
+ * Refuse an API base URL that would send the app secret and license key in
+ * the clear: https only, except plain http to 127.0.0.1, ::1 or localhost.
+ */
+function checkApiBaseUrl(apiBaseUrl) {
+  let url;
+  try {
+    url = new URL(apiBaseUrl);
+  } catch {
+    throw new Error("apiBaseUrl must be an absolute https URL");
+  }
+  if (url.protocol === "https:") {
+    return;
+  }
+  if (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
+    return;
+  }
+  throw new Error("apiBaseUrl must use https; plain http is only allowed for 127.0.0.1, ::1 or localhost");
 }
 
 /**
@@ -761,6 +784,7 @@ export class AuthForgeClient {
     this.heartbeatMode = this.onlineHeartbeat ? "SERVER" : "LOCAL";
     this.heartbeatInterval = Number.parseInt(String(heartbeatInterval), 10);
     this.apiBaseUrl = String(apiBaseUrl).replace(/\/+$/, "");
+    checkApiBaseUrl(this.apiBaseUrl);
     this.onFailure = typeof onFailure === "function" ? onFailure : null;
     this.requestTimeout = requestTimeout;
     // Requested grace period duration in seconds (equals the session TTL).
@@ -1176,7 +1200,9 @@ export class AuthForgeClient {
     }
     const opts = options ?? {};
     const blacklistHwid = opts.blacklistHwid !== false;
-    const blacklistIp = opts.blacklistIp !== false;
+    // Off unless asked for: an IP is often shared (an office, a school, a
+    // carrier NAT), so blocking it can lock out other customers.
+    const blacklistIp = opts.blacklistIp === true;
     const requestedRevoke = opts.revokeLicense !== false;
     const sessionTokenOption =
       typeof opts.sessionToken === "string" && opts.sessionToken.trim()
@@ -1514,7 +1540,12 @@ export class AuthForgeClient {
       this._requireHeartbeatVerdict(responseObject);
     }
     const expectedNonce = String(body.nonce ?? "").trim();
-    this._applySignedResponse(responseObject, expectedNonce, null, "heartbeat");
+    // A check-in answer that names another device or license (when it
+    // names them) is someone else's session: signature_mismatch.
+    this._applySignedResponse(responseObject, expectedNonce, null, "heartbeat", {
+      hwid: body.hwid,
+      licenseKey: this._licenseKey,
+    });
   }
 
   /**
@@ -1631,12 +1662,12 @@ export class AuthForgeClient {
   }
 
   /**
-   * `binding` is the `{ hwid, licenseKey }` sent in a validate request. The
-   * server echoes both into the signed payload; a response naming another
-   * device or license is a valid signature relayed from someone else's
-   * session, so it fails as `signature_mismatch`. Each field is enforced only
-   * when the payload carries it as a string (check-ins and older servers
-   * send neither).
+   * `binding` is the `{ hwid, licenseKey }` of the request (validate,
+   * renewal) or of the session (check-in). The server echoes both into the
+   * signed payload; a response naming another device or license is a valid
+   * signature relayed from someone else's session, so it fails as
+   * `signature_mismatch`. Each field is enforced only when the payload
+   * carries it as a string (older servers send neither on check-ins).
    */
   _parseValidateSuccess(responseObject, expectedNonce, binding = null) {
     if (!this._isSuccessStatus(responseObject?.status)) {

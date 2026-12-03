@@ -1555,6 +1555,105 @@ test("a request that gets no response twice fails with network_error after two a
   );
 });
 
+test("a check-in answer signed for another device or license ends the session with signature_mismatch", async () => {
+  for (const [label, override] of [
+    ["another hwid", { hwid: "someone-elses-hwid" }],
+    ["another license key", { licenseKey: "SOMEONE-ELSES-KEY" }],
+  ]) {
+    const signer = sessionSigner();
+    await withRecordingServer(
+      (request) => (request.path === "/auth/validate" ? signer.answer(request) : signer.answer(request, override)),
+      async (apiBaseUrl) => {
+        const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        advance(60);
+        await client._heartbeatTick();
+        assert.deepEqual(failures, [["heartbeat_failed", "signature_mismatch"]], label);
+        assert.equal(client.isAuthenticated(), false, label);
+        assert.equal(client.getSessionKind(), null, label);
+      },
+    );
+  }
+});
+
+test("a check-in answer that names neither hwid nor licenseKey (an older server) is still accepted", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) =>
+      request.path === "/auth/validate"
+        ? signer.answer(request)
+        : signer.answer(request, { issuedAt: CLOCK_START + 60, edit: ({ hwid, licenseKey, ...rest }) => rest }),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat"]);
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), true);
+    },
+  );
+});
+
+test("selfBan leaves the IP alone unless blacklistIp: true is passed, on both paths", async () => {
+  const client = new AuthForgeClient({
+    appId: "a",
+    appSecret: "s",
+    publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    hwidOverride: "h",
+    onFailure: () => {},
+  });
+  const posts = [];
+  client._postJson = async (p, body) => {
+    posts.push([p, { ...body }]);
+    return { status: "ok" };
+  };
+  await client.selfBan({ licenseKey: "SOME-KEY" });
+  await client.selfBan({ licenseKey: "SOME-KEY", blacklistIp: true });
+  await client.selfBan({ licenseKey: "SOME-KEY", blacklistIp: "yes" });
+  await client.selfBan({ sessionToken: "some.session.token" });
+  await client.selfBan({ sessionToken: "some.session.token", blacklistIp: true });
+  assert.deepEqual(
+    posts.map(([, body]) => [Object.hasOwn(body, "sessionToken"), body.blacklistIp, body.blacklistHwid]),
+    [
+      [false, false, true],
+      [false, true, true],
+      [false, false, true],
+      [true, false, true],
+      [true, true, true],
+    ],
+  );
+});
+
+test("an http:// API base URL is refused unless it points at this machine", () => {
+  const make = (apiBaseUrl) =>
+    new AuthForgeClient({ appId: "a", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride: "h", apiBaseUrl });
+  for (const url of [
+    "http://127.0.0.1:9",
+    "http://localhost:8080/",
+    "http://LOCALHOST",
+    "http://[::1]:1",
+    "https://auth.authforge.cc",
+    "https://proxy.example.com/authforge/",
+  ]) {
+    assert.doesNotThrow(() => make(url), url);
+  }
+  for (const url of [
+    "http://auth.authforge.cc",
+    "http://192.168.1.10:8080",
+    "http://127.0.0.2",
+    "http://localhost.example.com",
+    "ftp://auth.authforge.cc",
+  ]) {
+    assert.throws(
+      () => make(url),
+      { message: "apiBaseUrl must use https; plain http is only allowed for 127.0.0.1, ::1 or localhost" },
+      url,
+    );
+  }
+  assert.throws(() => make("auth.authforge.cc"), { message: "apiBaseUrl must be an absolute https URL" });
+});
+
 test("a non-finite heartbeatInterval is refused", () => {
   for (const heartbeatInterval of [Number.NaN, Number.POSITIVE_INFINITY, "soon"]) {
     assert.throws(
