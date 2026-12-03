@@ -420,7 +420,7 @@ await client.selfBan({
 - In pre-session mode, revoke is always disabled client-side to avoid unsafe key revocations.
 - Not available after `loginFromFile()`: offline sessions have no server session, so `selfBan()` with no explicit `licenseKey` / `sessionToken` rejects with `offline_session` without contacting the server.
 - Never calls `onFailure` or `process.exit`: every failure rejects, including a network failure after the retry (an `AuthForgeError` with `error.code` `network_error` or `timeout`).
-- `blacklistIp` defaults to `false` (only `true` turns it on): an IP is often shared by an office, a school or a carrier NAT, and blocking it locks out everyone behind it. The SDK always sends the field, so the server's own default (blocking the IP when the field is absent) applies only to raw HTTP callers.
+- `blacklistIp` defaults to `false` (only `true` turns it on): an IP is often shared by an office, a school or a carrier NAT, and blocking it locks out everyone behind it. The SDK always sends the field; the server, too, blocks the IP only when a request asks for it. SDK versions up to 2.0.1 send `blacklistIp: true` by default, so apps still on them keep blocking the IP until they upgrade.
 
 ## How It Works
 
