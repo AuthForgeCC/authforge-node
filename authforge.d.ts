@@ -25,10 +25,12 @@ export interface AuthForgeClientOptions {
    */
   publicKey: string | readonly string[];
   /**
-   * Enable online check-ins: periodic POST /auth/heartbeat calls for fast
-   * revocation and concurrent-use detection. Defaults to `false`, which means
-   * the client runs through the grace period on the signed session without
-   * contacting AuthForge until the session TTL expires.
+   * Enable online check-ins: a POST /auth/heartbeat every `heartbeatInterval`
+   * seconds, which picks up a revocation, an expiry or a device reset while
+   * the app runs (it does not detect two copies running on one device ID).
+   * Defaults to `false`: the client runs on the signed session without
+   * contacting AuthForge until the last part of the session's lifetime, when
+   * `autoRenew` refreshes it with one check-in.
    */
   onlineHeartbeat?: boolean;
   /**
@@ -37,7 +39,16 @@ export interface AuthForgeClientOptions {
    * "LOCAL" maps to the default.
    */
   heartbeatMode?: string;
+  /**
+   * Seconds between background checks (default 900, at least 10). A value of
+   * at least half the session TTL writes one warning to stderr: sessions may
+   * lapse between checks.
+   */
   heartbeatInterval?: number;
+  /**
+   * Must be https. Plain http is refused at construction unless the host is
+   * `127.0.0.1`, `::1` or `localhost` (a local test server).
+   */
   apiBaseUrl?: string;
   /**
    * Called on `login_failed`, `heartbeat_failed` and `offline_login_failed`.
@@ -45,11 +56,31 @@ export interface AuthForgeClientOptions {
    * call it. For `heartbeat_failed`, `error` is an
    * `AuthForgeError`: transient failures keep checking in, fatal ones have
    * already cleared the session. The callback may call `logout()`,
-   * `isAuthenticated()` or `login()`. Without a callback, a transient
-   * background check failure logs a one-line warning to stderr and check-ins
-   * continue; any other failure exits the process.
+   * `isAuthenticated()` or `login()`. Without a callback the SDK never ends
+   * the process (unless `exitOnFailure`): a failed `login()` returns `false`
+   * (the reason is in `getLastFailure()`), a transient background check
+   * failure logs a one-line warning to stderr and check-ins continue, and a
+   * background failure that ends the session logs
+   * `AuthForge: session ended (<code>)`. An exception thrown by the callback
+   * is dropped.
    */
   onFailure?: ((reason: string, error: Error | null) => void) | null;
+  /**
+   * Renew the session instead of losing it (default `true`): a session whose
+   * lifetime has run out, or a check-in answered `session_expired`, gets a new
+   * signed session from POST /auth/renew (1 credit, like a login), and in the
+   * default mode the session is refreshed with one check-in (1/10 credit, as
+   * any check-in) in the last fifth of its lifetime (at least two
+   * `heartbeatInterval`s). `false` keeps 2.0.1's behaviour: the session ends
+   * when its lifetime is over.
+   */
+  autoRenew?: boolean;
+  /**
+   * 2.0.1's process exit, opt-in (default `false`): `process.exit(1)` when a
+   * `login_failed` or a session-ending `heartbeat_failed` has no `onFailure`,
+   * or when `onFailure` throws. Never for `offline_login_failed`.
+   */
+  exitOnFailure?: boolean;
   requestTimeout?: number;
   /**
    * Requested grace period duration in seconds (equals the session token
@@ -95,8 +126,8 @@ export type ValidateLicenseResult = ValidateLicenseSuccess | ValidateLicenseFail
  * it), or an SDK code such as `network_error`, `timeout`,
  * `http_error_<status>` (non-JSON error body), `unexpected_response` (a failed
  * check-in whose body is not `{"status":"failed","error":"<code>"}`) or
- * `signature_mismatch` (a bad signature, or a signed `/auth/validate`
- * response whose `hwid` / `licenseKey` are not the ones this client sent).
+ * `signature_mismatch` (a bad signature, or a signed login, check-in or
+ * renewal response whose `hwid` / `licenseKey` are not this client's).
  */
 export declare class AuthForgeError extends Error {
   constructor(code: string, message?: string, options?: { cause?: unknown });
@@ -263,7 +294,10 @@ export interface ActivateOfflineOptions {
 export interface SelfBanOptions {
   /** Blacklist this machine's HWID. Default `true`. */
   blacklistHwid?: boolean;
-  /** Blacklist the caller's IP. Default `true`. */
+  /**
+   * Blacklist the caller's IP. Default `false` (only `true` turns it on): an
+   * IP is often shared by an office, a school or a carrier NAT.
+   */
   blacklistIp?: boolean;
   /** Revoke the license. Default `true`; only honored in post-session mode. */
   revokeLicense?: boolean;
@@ -271,6 +305,22 @@ export interface SelfBanOptions {
   sessionToken?: string;
   /** License key for pre-session mode, used when there is no session token. */
   licenseKey?: string;
+}
+
+/** Where the HWID comes from; see `getHwidSource()`. */
+export type HwidSource = "machine-id" | "legacy" | "override";
+
+/** The last failure the client reported; see `getLastFailure()`. */
+export interface AuthForgeFailure {
+  reason: "login_failed" | "heartbeat_failed" | "offline_login_failed";
+  /**
+   * The server's error code, or the SDK's (`network_error`, `session_expired`,
+   * `signature_mismatch`, ...). For `offline_login_failed`: the verifier's code
+   * (`bad_signature`, `expired`, ...) or `read_error` when the file could not
+   * be read.
+   */
+  code: string;
+  error: Error | null;
 }
 
 /** How the client authenticated: server session (`login`) or local file (`loginFromFile`/`activateOffline`). */
@@ -322,6 +372,8 @@ export declare class AuthForgeClient {
   readonly onFailure: ((reason: string, error: Error | null) => void) | null;
   readonly requestTimeout: number;
   readonly ttlSeconds: number | null;
+  readonly autoRenew: boolean;
+  readonly exitOnFailure: boolean;
 
   login(licenseKey: string): Promise<boolean>;
   /**
@@ -341,8 +393,9 @@ export declare class AuthForgeClient {
   /**
    * Authorize from an offline `.authforge` license file (path or armored text)
    * with no network access. Never starts the grace-period timer or online
-   * check-ins. Failures call `onFailure("offline_login_failed", error)` and
-   * return `false` (never `process.exit`).
+   * check-ins. Failures call `onFailure("offline_login_failed", error)`, are
+   * recorded for `getLastFailure()` and return `false` (never `process.exit`,
+   * even with `exitOnFailure`).
    */
   loginFromFile(pathOrText: string): boolean;
   /**
@@ -368,6 +421,22 @@ export declare class AuthForgeClient {
   /** HWID sent to AuthForge (or `hwidOverride`). Share it with the operator to get a bound file. */
   getHwid(): string;
   /**
+   * Where the HWID comes from: `"machine-id"` (the OS machine id),
+   * `"legacy"` (the pre-2.0 fingerprint, used only when the machine id could
+   * not be read; a warning on stderr at construction named the reason) or
+   * `"override"` (`hwidOverride`).
+   */
+  getHwidSource(): HwidSource;
+  /**
+   * The last failure reported with a reason (`login_failed`,
+   * `heartbeat_failed`, `offline_login_failed`), with or without
+   * `onFailure`, or `null`. A successful `login()` or `loginFromFile()`
+   * clears it; `logout()` does not. Background failures that are not
+   * reported (a default-mode refresh or renewal that failed transiently and
+   * will be tried again) are not recorded.
+   */
+  getLastFailure(): AuthForgeFailure | null;
+  /**
    * Activation request (`.authforge-request`) for this machine. No network,
    * no app secret. `machineName` is omitted unless `includeMachineName` is true.
    */
@@ -375,7 +444,13 @@ export declare class AuthForgeClient {
   /** Write an activation request to `path`. */
   writeActivationRequest(path: string, options?: CreateActivationRequestOptions): void;
   logout(): void;
-  /** `true` for an online session (login) or an offline one (loginFromFile / activateOffline). */
+  /**
+   * `true` while the client holds a valid session: an online one (login)
+   * whose signed lifetime has not run out by the local clocks, or an offline
+   * one (loginFromFile / activateOffline) before the file's `expiresAt`. Read
+   * at call time, without waiting for a background check. A pure query: it
+   * never ends the session or calls `onFailure`.
+   */
   isAuthenticated(): boolean;
   /**
    * Which kind of session the client holds: `"online"` after `login()`,
@@ -386,14 +461,14 @@ export declare class AuthForgeClient {
    */
   getSessionKind(): SessionKind | null;
   /**
-   * The latest decoded signed payload: from the last login (or offline file),
-   * or from the last online check-in, whose payload carries no variables. Read
+   * The latest decoded signed payload: from the last login, renewal or
+   * check-in (a check-in's payload carries no variables), or the offline file. Read
    * variables through `getAppVariables()` / `getLicenseVariables()`.
    */
   getSessionData(): SessionData | null;
-  /** App variables from the last login (or offline file); kept across online check-ins. */
+  /** App variables from the last login or renewal (or offline file); kept across check-ins. */
   getAppVariables(): VariableMap | null;
-  /** License variables from the last login (or offline file); kept across online check-ins. */
+  /** License variables from the last login or renewal (or offline file); kept across check-ins. */
   getLicenseVariables(): VariableMap | null;
 }
 

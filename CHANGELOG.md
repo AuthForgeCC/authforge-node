@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Behaviour changes
+
+- **The SDK no longer ends your process.** Without an `onFailure` callback, a failed `login()` returns `false` and writes nothing (the reason is in the new `getLastFailure()`), and a background check that ends the session writes `AuthForge: session ended (<code>)` to stderr and leaves `isAuthenticated()` `false`, instead of calling `process.exit(1)`. An exception thrown by `onFailure` is dropped instead of exiting. An app that relied on the exit to stop must now check the result of `login()` and `isAuthenticated()`, or pass `onFailure`; `exitOnFailure: true` restores 2.0.1's behaviour exactly.
+- **Sessions are renewed instead of lost (`autoRenew`, on by default).** In the default mode the SDK refreshes the session with one check-in in the last fifth of its lifetime (at least two `heartbeatInterval`s), at the check-in price (1/10 credit); a transient failure of that check-in is not reported and is retried at the next tick. A session that lapsed anyway (a check-in answered `session_expired`, a sleep past the TTL, a rotated signing secret) is renewed with `POST /auth/renew` for 1 credit, the price of a login; the renewal is checked like a login response and replaces the session and both variable maps. A process built from the quick start no longer stops a day after it starts. `autoRenew: false` keeps 2.0.1's behaviour. Needs the AuthForge backend with `/auth/renew`; against one without it, a session ends at the end of its lifetime as before.
+- **`selfBan()` no longer blocks the IP address by default.** `blacklistIp` is now `false` unless you pass `true`: an IP is often shared by an office, a school or a carrier NAT. The HWID blacklist and the revoke keep their defaults.
+- **A plain `http://` `apiBaseUrl` is refused** at construction unless the host is `127.0.0.1`, `::1` or `localhost`, so the app secret and the license key are never sent in the clear.
+- **Session expiry follows the signed payload and two clocks.** A session's lifetime is the signed `expiresIn` minus the signed `timestamp` (cut short at `licenseExpiresAt`), and the time since it was received is the larger of the monotonic and the wall clock: a clock that is wrong by a constant amount no longer matters, setting it back no longer stretches a session, and time asleep still counts. `isAuthenticated()` applies this when called, so it is `false` as soon as the lifetime (or an offline file's `expiresAt`) is over, before any background check. A login whose signed session has no lifetime left fails with `session_expired`.
+
+### Fixes
+
+- **A request whose response was lost is retried with a fresh nonce.** The network retry resent the same nonce, which the server had already recorded, so it was refused as a replay. Every attempt now carries its own nonce and the answer is checked against the nonce that produced it. Only a request that got no HTTP response is retried; any HTTP response is final except a rate limit.
+- **A response cut off before its end no longer hangs.** The request never settled, so `login()` never returned, and a background check never finished and no later one ever ran. It now counts as a lost response and is retried once.
+- **A check-in answer signed for another device or license is rejected** (`signature_mismatch`, ends the session), as a login answer already was.
+- **The HWID can no longer be chosen through `SystemRoot`.** `reg.exe` is run from `C:\Windows\System32` whenever it is there; `SystemRoot` is read only when Windows is installed elsewhere. `reg.exe` and `ioreg` that could not start or did not answer within 2 s are run once more with 5 s before the SDK falls back to the legacy fingerprint.
+- A non-finite `heartbeatInterval` (`NaN`, `Infinity`) is refused instead of becoming a 1 ms timer.
+
+### Added
+
+- `autoRenew` and `exitOnFailure` options (see above).
+- `getLastFailure()`: the last failure reported (`login_failed`, `heartbeat_failed`, `offline_login_failed`) as `{ reason, code, error }`, with or without `onFailure`. A successful `login()` or `loginFromFile()` clears it; `logout()` does not.
+- `getHwidSource()`: `"machine-id"`, `"legacy"` or `"override"`. When the OS machine id cannot be read, one line on stderr names the reason before the legacy fingerprint is used.
+- A warning on stderr when `heartbeatInterval` is at least half the session TTL, since a session could lapse between two checks.
+- `session_scenario_vectors.json` and its generator: session scenarios every AuthForge SDK runs against a local fake server.
+
+### Docs
+
+- README and AGENTS.md: renewal and its price, the clocks, the no-exit default, the http rule, the `blacklistIp` default, cloned machines sharing a machine id (regenerate it per clone or pass a per-instance `hwidOverride`), and what online check-ins do: they pick up a revocation, an expiry or a device reset, and do not detect two copies on one device ID.
+
 ## 2.0.1
 
 ### Fixes
