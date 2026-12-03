@@ -6,11 +6,17 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import { basename, dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { clearInterval as clearIntervalTimer, setInterval as setIntervalTimer } from "node:timers";
 
 const DEFAULT_API_BASE_URL = "https://auth.authforge.cc";
 const RATE_LIMIT_RETRY_DELAYS = [2, 5];
 const NETWORK_RETRY_DELAY = 2;
+// The server's session TTL: 24 hours unless ttlSeconds asks for another
+// value, which it clamps to 1 hour .. 7 days.
+const DEFAULT_SESSION_TTL_SECONDS = 86400;
+const MIN_SESSION_TTL_SECONDS = 3600;
+const MAX_SESSION_TTL_SECONDS = 604800;
 const KNOWN_SERVER_ERRORS = new Set([
   "invalid_app",
   "invalid_key",
@@ -127,6 +133,21 @@ function sleepSeconds(seconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, seconds * 1000);
   });
+}
+
+/**
+ * Unix seconds from a signed `timestamp` / `licenseExpiresAt`: an ISO 8601
+ * string, or a number of seconds. `null` when the value is not usable.
+ */
+function unixSecondsFrom(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms / 1000 : null;
+  }
+  return null;
 }
 
 function cloneObject(value) {
@@ -676,6 +697,7 @@ export class AuthForgeClient {
     hwidOverride = null,
   ) {
     let onlineHeartbeat = false;
+    let autoRenew = true;
     if (appId && typeof appId === "object" && !Array.isArray(appId)) {
       const options = appId;
       appId = options.appId;
@@ -689,6 +711,7 @@ export class AuthForgeClient {
       requestTimeout = options.requestTimeout ?? 15;
       ttlSeconds = options.ttlSeconds ?? null;
       hwidOverride = options.hwidOverride ?? null;
+      autoRenew = options.autoRenew ?? true;
     }
 
     if (!appId || typeof appId !== "string") {
@@ -719,7 +742,9 @@ export class AuthForgeClient {
         "DeprecationWarning",
       );
     }
-    if (heartbeatInterval < 10) {
+    // A non-finite interval would become a 1 ms timer (setInterval(NaN)),
+    // and every tick may now send a request.
+    if (!Number.isFinite(Number(heartbeatInterval)) || heartbeatInterval < 10) {
       throw new Error("heartbeatInterval must be >= 10");
     }
 
@@ -743,6 +768,19 @@ export class AuthForgeClient {
     // Server default is 24h; the server clamps requests to 1h..7d.
     const parsedTtl = Number.parseInt(String(ttlSeconds ?? ""), 10);
     this.ttlSeconds = Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
+    // Renew a session that has lapsed (POST /auth/renew), and in the default
+    // mode refresh one that is near its end with a check-in. Off = 2.0.1.
+    this.autoRenew = Boolean(autoRenew);
+
+    const ttl =
+      this.ttlSeconds === null
+        ? DEFAULT_SESSION_TTL_SECONDS
+        : Math.min(MAX_SESSION_TTL_SECONDS, Math.max(MIN_SESSION_TTL_SECONDS, this.ttlSeconds));
+    if (this.heartbeatInterval >= ttl / 2) {
+      console.warn(
+        `AuthForge: heartbeatInterval ${this.heartbeatInterval}s is at least half the session TTL ${ttl}s; sessions may lapse between background checks`,
+      );
+    }
 
     this._heartbeatTimer = null;
     this._heartbeatStarted = false;
@@ -758,6 +796,12 @@ export class AuthForgeClient {
     // guard so the two modes can never be confused for each other.
     this._sessionKind = null;
     this._sessionExpiresIn = null;
+    // The signed session's lifetime (seconds, from the payload's own
+    // timestamp and expiry) and both local clocks when it was received. See
+    // _sessionSecondsLeft().
+    this._sessionLifetime = null;
+    this._sessionWallAtReceipt = null;
+    this._sessionMonoAtReceipt = null;
     this._lastNonce = null;
     this._rawPayloadB64 = null;
     this._signature = null;
@@ -768,6 +812,57 @@ export class AuthForgeClient {
     this._authenticated = false;
     this._offlineLicense = null;
     this._hwid = this._resolveHwid(hwidOverride);
+  }
+
+  /** Wall clock, Unix seconds. Read through this method so tests can move it. */
+  _wallClock() {
+    return Date.now() / 1000;
+  }
+
+  /** Monotonic clock, seconds from an arbitrary origin. Read through this method so tests can move it. */
+  _monotonicClock() {
+    return performance.now() / 1000;
+  }
+
+  /**
+   * Seconds the online session has left: its signed lifetime minus the time
+   * since it was received, by whichever clock says more time has passed. The
+   * monotonic clock keeps counting when the wall clock is set back; the wall
+   * clock keeps counting while the machine sleeps.
+   */
+  _sessionSecondsLeft() {
+    if (this._sessionLifetime === null) {
+      // No receipt clock (state set without a signed response): judge by the
+      // absolute expiry on the wall clock, as 2.0.1 did.
+      if (this._sessionExpiresIn === null) {
+        return Number.POSITIVE_INFINITY;
+      }
+      return Number(this._sessionExpiresIn) - this._wallClock();
+    }
+    const elapsed = Math.max(
+      this._monotonicClock() - this._sessionMonoAtReceipt,
+      this._wallClock() - this._sessionWallAtReceipt,
+    );
+    return this._sessionLifetime - elapsed;
+  }
+
+  /**
+   * Lifetime of a signed session: its end (`expiresIn`, lowered to the
+   * license's `licenseExpiresAt` when there is one) minus the payload's own
+   * `timestamp`. Both come from the server, so a local clock that is off by a
+   * constant amount does not matter. Without a usable timestamp the local
+   * wall clock stands in for it.
+   */
+  _signedSessionLifetime(parsed) {
+    let end = parsed.expiresIn;
+    const licenseEnd = typeof parsed.sessionData.licenseExpiresAt === "string"
+      ? unixSecondsFrom(parsed.sessionData.licenseExpiresAt)
+      : null;
+    if (licenseEnd !== null && licenseEnd < end) {
+      end = licenseEnd;
+    }
+    const issued = unixSecondsFrom(parsed.sessionData.timestamp) ?? this._wallClock();
+    return end - issued;
   }
 
   /** `"online"`, `"offline"` or `null` when not authenticated. */
@@ -848,6 +943,7 @@ export class AuthForgeClient {
       appId: this.appId,
       publicKey: this.publicKeys,
       hwid: this._hwid,
+      now: this._wallClock() * 1000,
     });
     if (!result.ok) {
       this._failSoft("offline_login_failed", new Error(result.error));
@@ -873,7 +969,7 @@ export class AuthForgeClient {
       appId: this.appId,
       publicKey: this.publicKeys,
       hwid: this._hwid,
-      now: options.now,
+      now: options.now ?? this._wallClock() * 1000,
     });
   }
 
@@ -1116,6 +1212,9 @@ export class AuthForgeClient {
     this._sessionToken = null;
     this._sessionKind = null;
     this._sessionExpiresIn = null;
+    this._sessionLifetime = null;
+    this._sessionWallAtReceipt = null;
+    this._sessionMonoAtReceipt = null;
     this._lastNonce = null;
     this._rawPayloadB64 = null;
     this._signature = null;
@@ -1127,15 +1226,24 @@ export class AuthForgeClient {
     this._offlineLicense = null;
   }
 
+  /**
+   * Whether the client holds a session that is still valid right now. An
+   * online session counts only while its signed lifetime lasts by the local
+   * clocks, and an offline file only before its `expiresAt`, whether or not
+   * a background check has run since. A pure query: it never ends the
+   * session or calls `onFailure`.
+   */
   isAuthenticated() {
     if (!this._authenticated) {
       return false;
     }
     switch (this._sessionKind) {
       case "online":
-        return Boolean(this._sessionToken);
-      case "offline":
-        return true;
+        return Boolean(this._sessionToken) && this._sessionSecondsLeft() > 0;
+      case "offline": {
+        const expiresAt = this._offlineLicense?.expiresAt ?? null;
+        return expiresAt === null || new Date(expiresAt).getTime() > this._wallClock() * 1000;
+      }
       case null:
         return false;
       default:
@@ -1170,35 +1278,42 @@ export class AuthForgeClient {
   }
 
   /**
-   * Run one background check. Transient failures are reported (a stderr
-   * warning when there is no `onFailure`) and the timer keeps checking in.
-   * Definitive failures drop the stored session first, so
-   * neither the grace period nor `isAuthenticated()` keeps the app running on
-   * it. `onFailure` may call `logout()`, `isAuthenticated()` or `login()`.
-   * A check that was in flight when `logout()`/`login()` ran is discarded.
+   * Run one background check (what the timer runs). Only an online session
+   * is checked: once it has ended, or for an offline file, a tick does
+   * nothing.
+   *
+   * Online check-ins post `/auth/heartbeat`; the default mode re-verifies the
+   * stored session locally and, with `autoRenew`, refreshes it with one
+   * check-in near its end. With `autoRenew`, a lapsed session (a check-in
+   * answered `session_expired`, or a lifetime that has run out) is renewed
+   * with `POST /auth/renew`. See `_onlineCheck()` and `_defaultModeCheck()`.
+   *
+   * A failure that remains is reported as `heartbeat_failed`: definitive
+   * failures drop the stored session first, so neither the grace period nor
+   * `isAuthenticated()` keeps the app running on it; transient ones keep the
+   * session. `onFailure` may call `logout()`, `isAuthenticated()` or
+   * `login()`. A check that was in flight when `logout()`/`login()` ran is
+   * discarded.
    */
   async _heartbeatTick() {
-    if (this._sessionKind === "offline" || this._heartbeatInFlight) {
+    if (this._sessionKind !== "online" || this._heartbeatInFlight) {
       return;
     }
     const generation = this._sessionGeneration;
     this._heartbeatInFlight = true;
     let failure = null;
     try {
-      if (this.onlineHeartbeat) {
-        await this._serverHeartbeat(generation);
-      } else {
-        this._gracePeriodCheck();
-      }
+      failure = this.onlineHeartbeat
+        ? await this._onlineCheck(generation)
+        : await this._defaultModeCheck(generation);
     } catch (error) {
-      failure = error;
+      failure = this._heartbeatError(error);
     } finally {
       this._heartbeatInFlight = false;
     }
     if (failure === null || generation !== this._sessionGeneration) {
       return;
     }
-    failure = this._heartbeatError(failure);
     if (failure.fatal) {
       this.logout();
     }
@@ -1207,6 +1322,126 @@ export class AuthForgeClient {
       return;
     }
     this._fail("heartbeat_failed", failure);
+  }
+
+  /**
+   * Online check-ins: one `/auth/heartbeat`. Returns the failure to report,
+   * or `null`. With `autoRenew`, a `session_expired` answer, or a transient
+   * failure once the session's lifetime is over, renews the session instead.
+   */
+  async _onlineCheck(generation) {
+    let failure;
+    try {
+      await this._serverHeartbeat(generation);
+      return null;
+    } catch (error) {
+      failure = this._toAuthForgeError(error);
+    }
+    if (generation !== this._sessionGeneration) {
+      return null;
+    }
+    if (
+      this.autoRenew &&
+      (failure.code === "session_expired" || (failure.transient && this._sessionSecondsLeft() <= 0))
+    ) {
+      return this._renewSession(generation, true);
+    }
+    return this._heartbeatError(failure);
+  }
+
+  /**
+   * The default (grace period) mode. The stored signed session is
+   * re-verified locally. Without `autoRenew` nothing is sent and the
+   * session ends with `session_expired` when its lifetime is over (2.0.1).
+   * With `autoRenew`, a session in the last part of its lifetime (at most a
+   * fifth of it, or two check-in intervals, whichever is longer) is
+   * refreshed with one check-in, and one whose lifetime is over is renewed.
+   * A transient failure of the refresh is not reported: the next tick tries
+   * again, and the grace period never reported check-in failures.
+   */
+  async _defaultModeCheck(generation) {
+    if (!this.autoRenew) {
+      this._gracePeriodCheck();
+      return null;
+    }
+    this._verifyStoredSession();
+    const left = this._sessionSecondsLeft();
+    if (left <= 0) {
+      return this._renewSession(generation, false);
+    }
+    const lifetime = this._sessionLifetime ?? 0;
+    if (left > Math.max(lifetime / 5, 2 * this.heartbeatInterval)) {
+      return null;
+    }
+    let failure;
+    try {
+      await this._serverHeartbeat(generation);
+      return null;
+    } catch (error) {
+      failure = this._toAuthForgeError(error);
+    }
+    if (generation !== this._sessionGeneration) {
+      return null;
+    }
+    if (failure.code === "session_expired") {
+      return this._renewSession(generation, false);
+    }
+    return failure.fatal ? failure : null;
+  }
+
+  /**
+   * `POST /auth/renew`: a new signed session for this device, checked as a
+   * login response is (status, nonce, signature, the signed `hwid` and
+   * `licenseKey`). It replaces the session and both variable maps; a renewal
+   * that answers without variables clears them. Costs one credit, as a
+   * login does.
+   *
+   * Returns the failure to report, or `null`: a definitive code ends the
+   * session with that code; a transient one keeps the session while its
+   * lifetime lasts (reported only with online check-ins), after which the
+   * session ends with `session_expired`. A renewal that was in flight when
+   * `logout()`/`login()` ran is discarded.
+   */
+  async _renewSession(generation, reportTransient) {
+    const licenseKey = this._licenseKey;
+    const body = {
+      appId: this.appId,
+      appSecret: this.appSecret,
+      licenseKey,
+      hwid: this._hwid,
+      nonce: this._generateNonce(),
+    };
+    if (this.ttlSeconds !== null) {
+      body.ttlSeconds = this.ttlSeconds;
+    }
+    let failure;
+    try {
+      const responseObject = await this._postJson("/auth/renew", body);
+      if (generation !== this._sessionGeneration) {
+        return null;
+      }
+      if (!this._isSuccessStatus(responseObject?.status)) {
+        this._requireHeartbeatVerdict(responseObject);
+      }
+      const expectedNonce = String(body.nonce ?? "").trim();
+      this._applySignedResponse(responseObject, expectedNonce, licenseKey, "renew", {
+        hwid: body.hwid,
+        licenseKey,
+      });
+      return null;
+    } catch (error) {
+      failure = this._toAuthForgeError(error);
+    }
+    if (generation !== this._sessionGeneration) {
+      return null;
+    }
+    if (failure.fatal) {
+      return failure;
+    }
+    if (this._sessionSecondsLeft() > 0) {
+      return reportTransient ? failure : null;
+    }
+    return new AuthForgeError("session_expired", "session_expired", { cause: failure });
   }
 
   _toAuthForgeError(error) {
@@ -1222,18 +1457,11 @@ export class AuthForgeClient {
 
   _heartbeatError(error) {
     const failure = this._toAuthForgeError(error);
-    // A transient failure can't extend the session past its signed TTL.
-    if (failure.transient && this._localSessionExpired()) {
+    // A transient failure can't extend the session past its signed lifetime.
+    if (failure.transient && this._sessionSecondsLeft() <= 0) {
       return new AuthForgeError("session_expired", "session_expired", { cause: failure });
     }
     return failure;
-  }
-
-  _localSessionExpired() {
-    if (this._sessionExpiresIn === null) {
-      return false;
-    }
-    return Math.floor(Date.now() / 1000) >= Number.parseInt(String(this._sessionExpiresIn), 10);
   }
 
   async _serverHeartbeat(generation = this._sessionGeneration) {
@@ -1279,26 +1507,28 @@ export class AuthForgeClient {
 
   /**
    * Grace period check: without any network call, re-verify the signed
-   * session obtained from activate/validate and fail once the session TTL
-   * (the grace period) has expired.
+   * session obtained from activate/validate and fail once its lifetime (the
+   * grace period) is over.
    */
   _gracePeriodCheck() {
+    this._verifyStoredSession();
+    if (this._sessionSecondsLeft() <= 0) {
+      throw new Error("session_expired");
+    }
+  }
+
+  /** Re-verify the stored signed session locally (no network, no expiry check). */
+  _verifyStoredSession() {
     const rawPayloadB64 = this._rawPayloadB64;
     const signature = this._signature;
-    const expiresIn = this._sessionExpiresIn;
 
     if (!rawPayloadB64 || !signature) {
       throw new Error("missing_local_verification_state");
     }
 
     this._verifySignature(rawPayloadB64, signature);
-    if (expiresIn === null) {
+    if (this._sessionExpiresIn === null) {
       throw new Error("missing_session_expiry");
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    if (now >= Number.parseInt(String(expiresIn), 10)) {
-      throw new Error("session_expired");
     }
   }
 
@@ -1459,8 +1689,19 @@ export class AuthForgeClient {
     };
   }
 
+  /**
+   * Store a signed session from a login (`context` "validate"), a check-in
+   * ("heartbeat") or a renewal ("renew"). A session whose signed lifetime is
+   * already over is refused with `session_expired`. A check-in keeps the
+   * stored variables unless it resends them; a login or a renewal replaces
+   * both maps (absent = none).
+   */
   _applySignedResponse(responseObject, expectedNonce, licenseKey, context = "validate", binding = null) {
     const parsed = this._parseValidateSuccess(responseObject, expectedNonce, binding);
+    const lifetime = this._signedSessionLifetime(parsed);
+    if (!(lifetime > 0)) {
+      throw new AuthForgeError("session_expired", "session_expired: the signed session has no lifetime left");
+    }
 
     if (licenseKey !== null) {
       this._licenseKey = licenseKey;
@@ -1468,6 +1709,9 @@ export class AuthForgeClient {
     this._sessionToken = parsed.sessionToken;
     this._sessionKind = "online";
     this._sessionExpiresIn = parsed.expiresIn;
+    this._sessionLifetime = lifetime;
+    this._sessionWallAtReceipt = this._wallClock();
+    this._sessionMonoAtReceipt = this._monotonicClock();
     this._lastNonce = expectedNonce;
     this._rawPayloadB64 = parsed.rawPayloadB64;
     this._signature = parsed.signature;

@@ -415,7 +415,9 @@ for (const [code, errorStatus] of DEFINITIVE_HEARTBEAT_CODES) {
             assert.equal(failure.error.transient, false);
             assert.equal(isTransientError(failure.error), false);
             assert.equal(failure.authenticated, false, "session is cleared before onFailure runs");
-            assert.equal(requests(), 1, "definitive codes are not retried");
+            // session_expired renews first (autoRenew), and this server
+            // refuses the renewal with the same code; nothing is retried.
+            assert.equal(requests(), code === "session_expired" ? 2 : 1, "definitive codes are not retried");
             assert.deepEqual(sleeps, []);
             assertInvalidated(client);
           });
@@ -424,6 +426,20 @@ for (const [code, errorStatus] of DEFINITIVE_HEARTBEAT_CODES) {
     });
   }
 }
+
+test("with autoRenew off, a check-in answered session_expired ends the session without a renewal", async () => {
+  await withServer(
+    () => [401, { status: "failed", error: "session_expired" }],
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = await onlineClient(apiBaseUrl, { autoRenew: false });
+      await tickWithTimer(client, () => {
+        assert.equal(onlyFailure(failures).error.code, "session_expired");
+        assert.equal(requests(), 1);
+        assertInvalidated(client);
+      });
+    },
+  );
+});
 
 test("heartbeat signature_mismatch (tampered success response) is definitive", async () => {
   const vectors = await readVectors();
@@ -600,8 +616,8 @@ test("heartbeat success after a transient failure refreshes the session", async 
   );
 });
 
-test("grace period expiry is definitive session_expired and drops the session", async () => {
-  const { client, failures } = await onlineClient("http://127.0.0.1:9", { onlineHeartbeat: false });
+test("with autoRenew off, grace period expiry is definitive session_expired and drops the session", async () => {
+  const { client, failures } = await onlineClient("http://127.0.0.1:9", { onlineHeartbeat: false, autoRenew: false });
   client._sessionExpiresIn = Math.floor(Date.now() / 1000) - 1;
   client._postJson = async () => {
     throw new Error("grace period must not use the network");
@@ -917,6 +933,465 @@ test("isTransientError: only the definitive allowlist is fatal", () => {
   }
   for (const value of [null, undefined, 42, new Error("revoked"), { code: "revoked" }]) {
     assert.equal(isTransientError(value), true, String(value));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Session renewal (`POST /auth/renew`) and the clocks
+// ---------------------------------------------------------------------------
+
+const CLOCK_LICENSE_KEY = "CLOCK-KEY-0000-0001";
+const CLOCK_START = 1_900_000_000;
+
+/**
+ * A signing key and signed session answers that echo the request's nonce and
+ * hwid, as the server's do. `issuedAt` is the server's clock (Unix seconds).
+ */
+function sessionSigner() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  let issued = 0;
+  return {
+    publicKey: Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("base64"),
+    answer(request, { issuedAt = CLOCK_START, lifetime = 3600, licenseKey = CLOCK_LICENSE_KEY, hwid, edit = (p) => p } = {}) {
+      issued += 1;
+      const expiresIn = issuedAt + lifetime;
+      const signedHwid = hwid ?? request.body.hwid;
+      const claims = { appId: request.body.appId, licenseKey, hwid: signedHwid, exp: expiresIn, n: issued };
+      const payloadObject = edit({
+        sessionToken: `${Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")}.test`,
+        timestamp: new Date(issuedAt * 1000).toISOString(),
+        expiresIn,
+        sessionExpiresAt: new Date(expiresIn * 1000).toISOString(),
+        nonce: request.body.nonce,
+        requestId: `req-${issued}`,
+        hwid: signedHwid,
+        licenseKey,
+        licenseExpiresAt: null,
+        maxHwidSlots: 1,
+        hwidCount: 1,
+      });
+      const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
+      const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
+      return [200, { status: "success", payload, signature, keyId: "test-key" }];
+    },
+  };
+}
+
+/** A client on fake clocks (wall starts at CLOCK_START), no timer, no retry waits. */
+function clockClient(apiBaseUrl, publicKey, overrides = {}) {
+  const failures = [];
+  const client = new AuthForgeClient({
+    appId: "clock-app",
+    appSecret: "clock-secret",
+    publicKey,
+    apiBaseUrl,
+    hwidOverride: "clock-hwid",
+    heartbeatInterval: 60,
+    onFailure: (reason, error) => failures.push([reason, error?.code ?? error?.message]),
+    ...overrides,
+  });
+  const clocks = { wall: CLOCK_START, mono: 1000 };
+  client._wallClock = () => clocks.wall;
+  client._monotonicClock = () => clocks.mono;
+  client._sleep = async () => {};
+  client._startHeartbeatOnce = () => {};
+  const advance = (seconds, { wall = seconds, mono = seconds } = {}) => {
+    clocks.wall += wall;
+    clocks.mono += mono;
+  };
+  return { client, failures, clocks, advance };
+}
+
+const paths = (requests) => requests.map((r) => r.path);
+
+test("a check-in answered session_expired renews the session: new token, both variable maps replaced", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/validate") {
+        return signer.answer(request, {
+          edit: (p) => ({ ...p, appVariables: { tier: "pro" }, licenseVariables: { seat: "a" } }),
+        });
+      }
+      if (request.path === "/auth/heartbeat") {
+        return [401, { status: "failed", error: "session_expired" }];
+      }
+      return signer.answer(request, { issuedAt: CLOCK_START + 60, edit: (p) => ({ ...p, appVariables: { tier: "team" } }) });
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, {
+        onlineHeartbeat: true,
+        ttlSeconds: 7200,
+      });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]);
+      const renew = requests[2].body;
+      assert.deepEqual(Object.keys(renew).sort(), ["appId", "appSecret", "hwid", "licenseKey", "nonce", "ttlSeconds"]);
+      assert.equal(renew.appId, "clock-app");
+      assert.equal(renew.appSecret, "clock-secret");
+      assert.equal(renew.licenseKey, CLOCK_LICENSE_KEY);
+      assert.equal(renew.hwid, "clock-hwid");
+      assert.equal(renew.ttlSeconds, 7200);
+      assert.equal(new Set(requests.map((r) => r.body.nonce)).size, 3, "a fresh nonce on every request");
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), true);
+      assert.equal(client._sessionToken, JSON.parse(Buffer.from(client._rawPayloadB64, "base64")).sessionToken);
+      assert.deepEqual(client.getAppVariables(), { tier: "team" });
+      assert.equal(client.getLicenseVariables(), null, "a renewal without license variables clears them");
+    },
+  );
+});
+
+test("the default mode sends nothing until the last fifth of the session, then refreshes it with one check-in", async () => {
+  const signer = sessionSigner();
+  let serverClock = CLOCK_START;
+  await withRecordingServer(
+    (request) =>
+      request.path === "/auth/validate"
+        ? signer.answer(request, { edit: (p) => ({ ...p, licenseVariables: { seat: "a" } }) })
+        : signer.answer(request, { issuedAt: serverClock }),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      const loginToken = client._sessionToken;
+      // 3600 s session, 60 s ticks: refresh once at most 720 s are left.
+      advance(2800);
+      serverClock += 2800;
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate"]);
+      advance(100);
+      serverClock += 100;
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat"]);
+      assert.equal(requests[1].body.sessionToken, loginToken);
+      assert.notEqual(client._sessionToken, loginToken);
+      assert.deepEqual(failures, []);
+      assert.deepEqual(client.getLicenseVariables(), { seat: "a" }, "a check-in keeps the login's variables");
+      // The refreshed session runs a full hour from the check-in.
+      advance(3500);
+      assert.equal(client.isAuthenticated(), true);
+      await client._heartbeatTick();
+      assert.equal(requests.length, 3, "due again in its own last fifth");
+    },
+  );
+});
+
+test("a default-mode refresh that fails transiently is silent and tried again at the next tick", async () => {
+  const signer = sessionSigner();
+  let checkIns = 0;
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/validate") return signer.answer(request);
+      checkIns += 1;
+      return checkIns === 1 ? [503, { status: "failed", error: "system_error" }] : signer.answer(request, { issuedAt: CLOCK_START + 3000 });
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3000);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [], "not reported");
+      assert.equal(client.isAuthenticated(), true);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"]);
+      assert.equal(client.isAuthenticated(), true);
+      assert.equal(client._sessionSecondsLeft(), 3600);
+    },
+  );
+});
+
+test("a default-mode refresh answered with a definitive code ends the session", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => (request.path === "/auth/validate" ? signer.answer(request) : [410, { status: "failed", error: "revoked" }]),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3000);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [["heartbeat_failed", "revoked"]]);
+      assert.equal(client.isAuthenticated(), false);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat"], "nothing is sent after the session ended");
+      assert.equal(failures.length, 1);
+    },
+  );
+});
+
+test("a default-mode session whose lifetime is over renews at the next tick", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.answer(request, { issuedAt: request.path === "/auth/renew" ? CLOCK_START + 4000 : CLOCK_START }),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(4000, { mono: 0 }); // asleep: only the wall clock moved
+      assert.equal(client.isAuthenticated(), false, "expired before any tick");
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/renew"]);
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), true);
+      assert.equal(client._sessionSecondsLeft(), 3600);
+    },
+  );
+});
+
+test("a renewal that fails transiently after the lifetime is over ends the session with session_expired", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => (request.path === "/auth/validate" ? signer.answer(request) : [503, { status: "failed", error: "system_error" }]),
+    async (apiBaseUrl, requests) => {
+      const seen = [];
+      const { client, advance } = clockClient(apiBaseUrl, signer.publicKey, {
+        onFailure: (reason, error) => seen.push([reason, error.code, error.cause?.code]),
+      });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3600);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/renew"]);
+      assert.deepEqual(seen, [["heartbeat_failed", "session_expired", "system_error"]]);
+      assert.equal(client.isAuthenticated(), false);
+      assert.equal(client.getSessionKind(), null);
+    },
+  );
+});
+
+test("online check-ins: a transient renewal failure keeps the session while it lasts and is reported", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/validate") return signer.answer(request);
+      if (request.path === "/auth/heartbeat") return [401, { status: "failed", error: "session_expired" }];
+      return [503, { status: "failed", error: "system_error" }];
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]);
+      assert.deepEqual(failures, [["heartbeat_failed", "system_error"]]);
+      assert.equal(client.isAuthenticated(), true);
+      advance(3600);
+      await client._heartbeatTick();
+      assert.deepEqual(failures.at(-1), ["heartbeat_failed", "session_expired"]);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+test("online check-ins: a transient check-in failure once the lifetime is over renews first", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/heartbeat") return [503, { status: "failed", error: "system_error" }];
+      return signer.answer(request, { issuedAt: request.path === "/auth/renew" ? CLOCK_START + 3600 : CLOCK_START });
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3600);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]);
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), true);
+    },
+  );
+});
+
+test("a renewal response signed for another device or license is refused and ends the session", async () => {
+  for (const [label, override] of [
+    ["another hwid", { hwid: "someone-elses-hwid" }],
+    ["another license key", { licenseKey: "SOMEONE-ELSES-KEY" }],
+  ]) {
+    const signer = sessionSigner();
+    await withRecordingServer(
+      (request) =>
+        request.path === "/auth/validate" ? signer.answer(request) : signer.answer(request, override),
+      async (apiBaseUrl) => {
+        const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        advance(3600);
+        await client._heartbeatTick();
+        assert.deepEqual(failures, [["heartbeat_failed", "signature_mismatch"]], label);
+        assert.equal(client.isAuthenticated(), false, label);
+      },
+    );
+  }
+});
+
+test("logout() while a renewal is in flight discards it", async () => {
+  const signer = sessionSigner();
+  let received;
+  const renewalReceived = new Promise((resolve) => {
+    received = resolve;
+  });
+  await withRecordingServer(
+    async (request) => {
+      if (request.path === "/auth/validate") return signer.answer(request);
+      received();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return signer.answer(request, { issuedAt: CLOCK_START + 3600 });
+    },
+    async (apiBaseUrl) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3600);
+      const tick = client._heartbeatTick();
+      await renewalReceived;
+      client.logout();
+      await tick;
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), false);
+      assert.equal(client._sessionToken, null);
+    },
+  );
+});
+
+test("with autoRenew off the default mode sends nothing, and the clocks still end the session", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.answer(request),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { autoRenew: false });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3500);
+      await client._heartbeatTick();
+      advance(99);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate"]);
+      assert.equal(client.isAuthenticated(), true);
+      advance(1);
+      assert.equal(client.isAuthenticated(), false);
+      assert.deepEqual(failures, []);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [["heartbeat_failed", "session_expired"]]);
+      assert.deepEqual(paths(requests), ["/auth/validate"]);
+    },
+  );
+});
+
+test("the wall clock set back does not stretch a session, and a sleep (wall clock only) ends it", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.answer(request),
+    async (apiBaseUrl) => {
+      const { client, advance } = clockClient(apiBaseUrl, signer.publicKey, { autoRenew: false });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3599, { wall: -86400 });
+      assert.equal(client.isAuthenticated(), true);
+      advance(1, { wall: 0 });
+      assert.equal(client.isAuthenticated(), false, "the monotonic clock ended it");
+
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(0, { wall: 3600, mono: 0 });
+      assert.equal(client.isAuthenticated(), false, "the wall clock ended it");
+    },
+  );
+});
+
+test("a local clock that is off by a constant amount does not change the session's lifetime", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    // The server's clock is a day ahead of this machine's.
+    (request) => signer.answer(request, { issuedAt: CLOCK_START + 86400 }),
+    async (apiBaseUrl) => {
+      const { client, advance } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.equal(client._sessionSecondsLeft(), 3600);
+      advance(3599);
+      assert.equal(client.isAuthenticated(), true);
+    },
+  );
+});
+
+test("login refuses a signed session with no lifetime left, as session_expired", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.answer(request, { lifetime: 0 }),
+    async (apiBaseUrl) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), false);
+      assert.deepEqual(failures, [["login_failed", "session_expired"]]);
+      assert.equal(client.isAuthenticated(), false);
+      assert.equal(client.getSessionKind(), null);
+    },
+  );
+});
+
+test("a license that expires before the session shortens it", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) =>
+      signer.answer(request, {
+        edit: (p) => ({ ...p, licenseExpiresAt: new Date((CLOCK_START + 600) * 1000).toISOString() }),
+      }),
+    async (apiBaseUrl) => {
+      const { client, advance } = clockClient(apiBaseUrl, signer.publicKey, { autoRenew: false });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.equal(client._sessionSecondsLeft(), 600);
+      advance(600);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+test("a signed session without a usable timestamp is dated by the local wall clock", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.answer(request, { edit: ({ timestamp, ...p }) => p }),
+    async (apiBaseUrl) => {
+      const { client, clocks } = clockClient(apiBaseUrl, signer.publicKey);
+      clocks.wall = CLOCK_START + 1000;
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.equal(client._sessionSecondsLeft(), 2600);
+    },
+  );
+});
+
+test("an offline file stops authenticating once its expiresAt passes, without any tick", async () => {
+  const vectors = await readOfflineVectors();
+  const c = vectors.cases.find((item) => item.name === "good_bound");
+  const client = new AuthForgeClient({ appId: c.appId, publicKey: c.publicKey, hwidOverride: c.hwid, onFailure: () => {} });
+  const expiresAtSeconds = Date.parse("2027-01-01T00:00:00.000Z") / 1000;
+  let wall = Date.parse(c.now) / 1000;
+  client._wallClock = () => wall;
+  assert.equal(client.loginFromFile(c.file), true);
+  assert.equal(client.isAuthenticated(), true);
+  wall = expiresAtSeconds - 1;
+  assert.equal(client.isAuthenticated(), true);
+  wall = expiresAtSeconds;
+  assert.equal(client.isAuthenticated(), false);
+  assert.equal(client.getSessionKind(), "offline", "the file's session is not torn down, only no longer valid");
+});
+
+test("a heartbeatInterval of at least half the session TTL warns once at construction", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const make = (options) =>
+    new AuthForgeClient({ appId: "a", appSecret: "s", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride: "h", ...options });
+  make({ heartbeatInterval: 43199 });
+  make({ heartbeatInterval: 1799, ttlSeconds: 3600 });
+  make({ heartbeatInterval: 1799, ttlSeconds: 60 }); // the server raises 60 to 3600
+  assert.equal(warn.mock.callCount(), 0);
+  make({ heartbeatInterval: 43200 });
+  make({ heartbeatInterval: 1800, ttlSeconds: 3600 });
+  assert.deepEqual(
+    warn.mock.calls.map((call) => call.arguments),
+    [
+      ["AuthForge: heartbeatInterval 43200s is at least half the session TTL 86400s; sessions may lapse between background checks"],
+      ["AuthForge: heartbeatInterval 1800s is at least half the session TTL 3600s; sessions may lapse between background checks"],
+    ],
+  );
+});
+
+test("a non-finite heartbeatInterval is refused", () => {
+  for (const heartbeatInterval of [Number.NaN, Number.POSITIVE_INFINITY, "soon"]) {
+    assert.throws(
+      () => new AuthForgeClient({ appId: "a", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", heartbeatInterval }),
+      { message: "heartbeatInterval must be >= 10" },
+    );
   }
 });
 
@@ -1279,11 +1754,11 @@ async function withRecordingServer(respond, fn) {
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       const request = { method: req.method, path: req.url, headers: req.headers, body: JSON.parse(raw) };
       requests.push(request);
-      const [status, body] = respond(request);
+      const [status, body] = await respond(request);
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(typeof body === "string" ? body : JSON.stringify(body));
     });
