@@ -280,7 +280,7 @@ const ACTIVATION_REQUEST_VERSION = 1;
 const ACTIVATION_REQUEST_TYP = "authforge-activation-request";
 const BEGIN_ACTIVATION_REQUEST = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 const END_ACTIVATION_REQUEST = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-const SDK_TAG = "node/2.0.1";
+const SDK_TAG = "node/3.0.0";
 // Sent on every API request so the server can tell SDK builds apart.
 const SDK_HEADER_NAME = "X-AuthForge-SDK";
 const SDK_HEADER_VALUE = `authforge-${SDK_TAG}`;
