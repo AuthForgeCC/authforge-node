@@ -698,6 +698,7 @@ export class AuthForgeClient {
   ) {
     let onlineHeartbeat = false;
     let autoRenew = true;
+    let exitOnFailure = false;
     if (appId && typeof appId === "object" && !Array.isArray(appId)) {
       const options = appId;
       appId = options.appId;
@@ -712,6 +713,7 @@ export class AuthForgeClient {
       ttlSeconds = options.ttlSeconds ?? null;
       hwidOverride = options.hwidOverride ?? null;
       autoRenew = options.autoRenew ?? true;
+      exitOnFailure = options.exitOnFailure ?? false;
     }
 
     if (!appId || typeof appId !== "string") {
@@ -771,6 +773,9 @@ export class AuthForgeClient {
     // Renew a session that has lapsed (POST /auth/renew), and in the default
     // mode refresh one that is near its end with a check-in. Off = 2.0.1.
     this.autoRenew = Boolean(autoRenew);
+    // 2.0.1 behaviour, opt-in: process.exit(1) when a failure has no
+    // onFailure to go to (or onFailure throws). Off, the SDK never exits.
+    this.exitOnFailure = Boolean(exitOnFailure);
 
     const ttl =
       this.ttlSeconds === null
@@ -811,7 +816,21 @@ export class AuthForgeClient {
     this._licenseVariables = null;
     this._authenticated = false;
     this._offlineLicense = null;
+    // { reason, code, error } of the last failure reported with a reason;
+    // see getLastFailure().
+    this._lastFailure = null;
     this._hwid = this._resolveHwid(hwidOverride);
+  }
+
+  /**
+   * The last failure the client reported (`login_failed`, `heartbeat_failed`
+   * or `offline_login_failed`), with or without an `onFailure` callback:
+   * `{ reason, code, error }`, or `null`. `code` is the server's error code
+   * or the SDK's own (`network_error`, `session_expired`, ...). A successful
+   * `login()` or `loginFromFile()` clears it; `logout()` does not.
+   */
+  getLastFailure() {
+    return this._lastFailure ? { ...this._lastFailure } : null;
   }
 
   /** Wall clock, Unix seconds. Read through this method so tests can move it. */
@@ -926,9 +945,9 @@ export class AuthForgeClient {
    * clock. Online `login()` is untouched.
    *
    * Returns `true`/`false`; failures are reported through `onFailure` with
-   * reason `offline_login_failed` (never `process.exit`, unlike `login()`
-   * without a callback - an unreadable file should not kill an air-gapped
-   * process without a chance to show the user why).
+   * reason `offline_login_failed` and `getLastFailure()` (never
+   * `process.exit`, even with `exitOnFailure` - an unreadable file should
+   * not kill an air-gapped process without a chance to show the user why).
    */
   loginFromFile(pathOrText) {
     let text;
@@ -1100,9 +1119,14 @@ export class AuthForgeClient {
       ...(license.licenseExpiresAt !== undefined ? { licenseExpiresAt: license.licenseExpiresAt } : {}),
     };
     this._authenticated = true;
+    this._lastFailure = null;
   }
 
   _failSoft(reason, error) {
+    // The verifier's code (bad_signature, expired, ...), or read_error when
+    // the file could not be read at all.
+    const code = offlineLicenseErrors.includes(error?.message) ? error.message : "read_error";
+    this._lastFailure = { reason, code, error };
     if (this.onFailure) {
       try {
         this.onFailure(reason, error);
@@ -1128,10 +1152,11 @@ export class AuthForgeClient {
     this._sessionGeneration += 1;
     try {
       await this._validateAndStore(licenseKey);
+      this._lastFailure = null;
       this._startHeartbeatOnce();
       return true;
     } catch (error) {
-      this._fail("login_failed", error);
+      this._reportFailure("login_failed", error);
       return false;
     }
   }
@@ -1317,11 +1342,7 @@ export class AuthForgeClient {
     if (failure.fatal) {
       this.logout();
     }
-    if (failure.transient && !this.onFailure) {
-      console.warn(`AuthForge: background check failed (${failure.code}); retrying next interval`);
-      return;
-    }
-    this._fail("heartbeat_failed", failure);
+    this._reportFailure("heartbeat_failed", failure);
   }
 
   /**
@@ -1995,16 +2016,40 @@ export class AuthForgeClient {
     return cloneObject(value);
   }
 
-  _fail(reason, error = null) {
+  /**
+   * Report a `login_failed` or `heartbeat_failed` failure: record it for
+   * getLastFailure(), then hand it to `onFailure`. Without a callback the SDK
+   * never ends the process unless `exitOnFailure` asks for 2.0.1's exit: a
+   * failed login only returns false, a transient background failure writes
+   * one warning line, and a session that ended writes one line saying so.
+   * With `exitOnFailure`, a missing callback (except for a transient
+   * background failure) or a callback that throws exits with status 1.
+   */
+  _reportFailure(reason, error) {
+    this._lastFailure = { reason, code: this._toAuthForgeError(error).code, error };
     if (this.onFailure) {
       try {
         this.onFailure(reason, error);
-        return;
       } catch {
-        // Fall through to process exit if callback throws.
+        // Dropped: the SDK does not end the process for the caller's
+        // exception unless asked to.
+        if (this.exitOnFailure) {
+          process.exit(1);
+        }
       }
+      return;
     }
-    process.exit(1);
+    if (reason === "heartbeat_failed" && error.transient) {
+      console.warn(`AuthForge: background check failed (${error.code}); retrying next interval`);
+      return;
+    }
+    if (this.exitOnFailure) {
+      process.exit(1);
+      return;
+    }
+    if (reason === "heartbeat_failed") {
+      console.warn(`AuthForge: session ended (${error.code})`);
+    }
   }
 }
 

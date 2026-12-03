@@ -650,11 +650,11 @@ test("without onFailure, a transient heartbeat failure warns on stderr and keeps
   );
 });
 
-for (const [label, reply, expiresOffset] of [
-  ["revoked", [410, { status: "failed", error: "revoked" }], 3600],
-  ["TTL-promoted session_expired", [503, { status: "failed", error: "system_error" }], -1],
+for (const [label, reply, expiresOffset, code] of [
+  ["revoked", [410, { status: "failed", error: "revoked" }], 3600, "revoked"],
+  ["TTL-promoted session_expired", [503, { status: "failed", error: "system_error" }], -1, "session_expired"],
 ]) {
-  test(`without onFailure, a definitive heartbeat failure (${label}) still exits`, async (t) => {
+  test(`without onFailure, a definitive heartbeat failure (${label}) ends the session and says so on stderr, without exiting`, async (t) => {
     const warn = t.mock.method(console, "warn", () => {});
     const exit = t.mock.method(process, "exit", () => {});
     await withServer(
@@ -663,30 +663,143 @@ for (const [label, reply, expiresOffset] of [
         const { client } = await onlineClient(apiBaseUrl, { onFailure: null });
         client._sessionExpiresIn = Math.floor(Date.now() / 1000) + expiresOffset;
         await tickWithTimer(client, () => {
+          assert.equal(exit.mock.callCount(), 0);
+          assert.deepEqual(
+            warn.mock.calls.map((call) => call.arguments),
+            [[`AuthForge: session ended (${code})`]],
+          );
+          assertInvalidated(client);
+          const last = client.getLastFailure();
+          assert.equal(last.reason, "heartbeat_failed");
+          assert.equal(last.code, code);
+          assert.ok(last.error instanceof AuthForgeError);
+        });
+      },
+    );
+  });
+
+  test(`with exitOnFailure and no onFailure, a definitive heartbeat failure (${label}) exits as 2.0.1 did`, async (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    const exit = t.mock.method(process, "exit", () => {});
+    await withServer(
+      () => reply,
+      async (apiBaseUrl) => {
+        const { client } = await onlineClient(apiBaseUrl, { onFailure: null, exitOnFailure: true });
+        client._sessionExpiresIn = Math.floor(Date.now() / 1000) + expiresOffset;
+        await tickWithTimer(client, () => {
           assert.deepEqual(
             exit.mock.calls.map((call) => call.arguments),
             [[1]],
           );
           assert.equal(warn.mock.callCount(), 0);
           assertInvalidated(client);
+          assert.equal(client.getLastFailure().code, code);
         });
       },
     );
   });
 }
 
-test("without onFailure, a login failure still exits", async (t) => {
+test("with exitOnFailure and no onFailure, a transient heartbeat failure only warns, as 2.0.1 did", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   const exit = t.mock.method(process, "exit", () => {});
+  await withServer(
+    () => [503, { status: "failed", error: "system_error" }],
+    async (apiBaseUrl) => {
+      const { client } = await onlineClient(apiBaseUrl, { onFailure: null, exitOnFailure: true });
+      await tickWithTimer(client, () => {
+        assert.equal(exit.mock.callCount(), 0);
+        assert.deepEqual(
+          warn.mock.calls.map((call) => call.arguments),
+          [["AuthForge: background check failed (system_error); retrying next interval"]],
+        );
+        assertKept(client);
+      });
+    },
+  );
+});
+
+test("without onFailure, a failed login returns false and the reason is in getLastFailure(), without exiting", async (t) => {
+  const exit = t.mock.method(process, "exit", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
   await withServer(
     () => [401, { status: "failed", error: "invalid_key" }],
     async (apiBaseUrl) => {
       const { client } = await onlineClient(apiBaseUrl, { onFailure: null });
       client.logout();
       assert.equal(await client.login("license-key"), false);
+      assert.equal(exit.mock.callCount(), 0);
+      assert.equal(warn.mock.callCount(), 0, "nothing on stderr: the caller has the return value");
+      const last = client.getLastFailure();
+      assert.equal(last.reason, "login_failed");
+      assert.equal(last.code, "invalid_key");
+      assert.ok(last.error instanceof AuthForgeError);
+    },
+  );
+});
+
+test("with exitOnFailure and no onFailure, a failed login exits as 2.0.1 did", async (t) => {
+  const exit = t.mock.method(process, "exit", () => {});
+  await withServer(
+    () => [401, { status: "failed", error: "invalid_key" }],
+    async (apiBaseUrl) => {
+      const { client } = await onlineClient(apiBaseUrl, { onFailure: null, exitOnFailure: true });
+      client.logout();
+      assert.equal(await client.login("license-key"), false);
       assert.deepEqual(
         exit.mock.calls.map((call) => call.arguments),
         [[1]],
       );
+    },
+  );
+});
+
+for (const exitOnFailure of [false, true]) {
+  test(`an onFailure that throws is ${exitOnFailure ? "followed by an exit with exitOnFailure" : "dropped without exitOnFailure"}`, async (t) => {
+    const exit = t.mock.method(process, "exit", () => {});
+    await withServer(
+      () => [401, { status: "failed", error: "invalid_key" }],
+      async (apiBaseUrl) => {
+        const { client } = await onlineClient(apiBaseUrl, {
+          exitOnFailure,
+          onFailure: () => {
+            throw new Error("callback bug");
+          },
+        });
+        client.logout();
+        assert.equal(await client.login("license-key"), false);
+        assert.equal(exit.mock.callCount(), exitOnFailure ? 1 : 0);
+        assert.equal(client.getLastFailure().code, "invalid_key");
+      },
+    );
+  });
+}
+
+test("getLastFailure() is cleared by a successful login, not by logout()", async () => {
+  const vectors = await readVectors();
+  const validateCase = vectors.cases.find((item) => item.id === "validate_success");
+  let accept = false;
+  await withServer(
+    () =>
+      accept
+        ? [200, { status: "ok", payload: validateCase.payload, signature: validateCase.signature }]
+        : [410, { status: "failed", error: "revoked" }],
+    async (apiBaseUrl) => {
+      const { client } = await onlineClient(apiBaseUrl);
+      client.logout();
+      assert.equal(client.getLastFailure(), null);
+      assert.equal(await client.login("license-key"), false);
+      assert.equal(client.getLastFailure().code, "revoked");
+      client.logout();
+      assert.equal(client.getLastFailure().code, "revoked");
+      // A copy: changing it does not change the client's record.
+      client.getLastFailure().code = "changed";
+      assert.equal(client.getLastFailure().code, "revoked");
+      accept = true;
+      client._generateNonce = () => "nonce-validate-001";
+      assert.equal(await client.login("license-key"), true);
+      assert.equal(client.getLastFailure(), null);
+      client.logout();
     },
   );
 });
@@ -722,9 +835,21 @@ test("login timeout is reported once, as login_failed", async () => {
   );
 });
 
-test("without onFailure, a login network error exits once", async (t) => {
+test("without onFailure, a login network error is in getLastFailure() and does not exit", async (t) => {
   const exit = t.mock.method(process, "exit", () => {});
   const { client } = await onlineClient("http://127.0.0.1:9", { onFailure: null });
+  client.logout();
+  assert.equal(await client.login("license-key"), false);
+  assert.equal(exit.mock.callCount(), 0);
+  assert.deepEqual(
+    [client.getLastFailure().reason, client.getLastFailure().code],
+    ["login_failed", "network_error"],
+  );
+});
+
+test("with exitOnFailure and no onFailure, a login network error exits once", async (t) => {
+  const exit = t.mock.method(process, "exit", () => {});
+  const { client } = await onlineClient("http://127.0.0.1:9", { onFailure: null, exitOnFailure: true });
   client.logout();
   assert.equal(await client.login("license-key"), false);
   assert.deepEqual(
@@ -1093,6 +1218,7 @@ test("a default-mode refresh that fails transiently is silent and tried again at
       advance(3000);
       await client._heartbeatTick();
       assert.deepEqual(failures, [], "not reported");
+      assert.equal(client.getLastFailure(), null, "not recorded");
       assert.equal(client.isAuthenticated(), true);
       await client._heartbeatTick();
       assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"]);
@@ -1614,6 +1740,29 @@ test("loginFromFile rejects bad signature, wrong key, expired and HWID mismatch 
     assert.equal(failures.length, 1);
     assert.equal(failures[0][0], "offline_login_failed");
   }
+});
+
+test("loginFromFile failures are in getLastFailure() with the verifier's code, and never exit", async (t) => {
+  const exit = t.mock.method(process, "exit", () => {});
+  const vectors = await readOfflineVectors();
+  const byName = Object.fromEntries(vectors.cases.map((c) => [c.name, c]));
+  const good = byName.good_lifetime;
+  const client = new AuthForgeClient({
+    appId: good.appId,
+    publicKey: good.publicKey,
+    hwidOverride: good.hwid,
+    exitOnFailure: true,
+  });
+  assert.equal(client.loginFromFile(byName.bad_signature_tampered_body.file), false);
+  let last = client.getLastFailure();
+  assert.deepEqual([last.reason, last.code, last.error.message], ["offline_login_failed", "bad_signature", "bad_signature"]);
+  assert.equal(client.loginFromFile("no-such-license-file.authforge"), false);
+  last = client.getLastFailure();
+  assert.deepEqual([last.reason, last.code], ["offline_login_failed", "read_error"]);
+  assert.equal(last.error.code, "ENOENT");
+  assert.equal(exit.mock.callCount(), 0);
+  assert.equal(client.loginFromFile(good.file), true);
+  assert.equal(client.getLastFailure(), null);
 });
 
 test("loginFromFile reads a file from disk and client.verifyLicenseFile is side-effect free", async () => {
