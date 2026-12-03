@@ -4,6 +4,9 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
@@ -11,15 +14,18 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions are pinned to a commit; the comment names the release. Dependabot updates both.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # npm 12+ (needed for OIDC trusted publishing) requires
           # Node ^22.22.2 || ^24.15.0 || >=26. Node 20 is EOL.
           node-version: "24.x"
           registry-url: "https://registry.npmjs.org"
-      - name: Install latest npm (required for OIDC)
-        run: npm install -g npm@latest
+      # A fixed npm, not @latest: this job can publish, so the tool doing it
+      # should not change under it between releases. Raise it on purpose.
+      - name: Install npm 12.2.3 (required for OIDC)
+        run: npm install -g npm@12.2.3
       - name: Verify tag matches package version
         shell: bash
         run: |
