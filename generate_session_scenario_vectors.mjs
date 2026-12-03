@@ -1,0 +1,356 @@
+/**
+ * Generates `session_scenario_vectors.json`: the cross-SDK behavioural
+ * scenarios. Every SDK runs them against a local fake server of its own and
+ * must make the same requests and end in the same state.
+ *
+ * The crypto vectors pin bytes; these pin behaviour: login, a background check
+ * in the default mode, a check-in whose response has no variables, a response
+ * lost after the server processed the request, the clocks, and session
+ * renewal (`POST /auth/renew`). Copy the output unmodified into all six SDK
+ * repos in the same change.
+ *
+ * The fake server signs its answers at run time with the Ed25519 key derived
+ * from `signingSeed` (32 raw bytes, base64), because every request carries a
+ * fresh random nonce that the signed payload must echo. `conventions` in the
+ * output describes the server and the step format; every harness implements
+ * exactly that.
+ */
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SEED = createHash("sha256").update("authforge-session-scenario-signing-seed-v1", "utf8").digest();
+
+function publicKeyFromSeed(seed) {
+  // PKCS#8 wrapper for a raw Ed25519 seed (RFC 8410).
+  const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]);
+  const privateKey = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+  const spki = createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  return Buffer.from(spki.subarray(spki.length - 32));
+}
+
+const VALIDATE_FIELDS = {
+  appId: "$appId",
+  appSecret: "$appSecret",
+  licenseKey: "$licenseKey",
+  hwid: "$hwid",
+  nonce: "$nonce",
+};
+const HEARTBEAT_FIELDS = { appId: "$appId", sessionToken: "$token", hwid: "$hwid", nonce: "$nonce" };
+
+const validate = { path: "/auth/validate", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
+const renew = { path: "/auth/renew", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
+const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [] };
+
+const success = (lifetimeSeconds, variables = {}) => ({ kind: "success", lifetimeSeconds, ...variables });
+const error = (status, code) => ({ kind: "error", status, error: code });
+const drop = () => ({ kind: "drop" });
+const advance = (seconds, overrides = {}) => ({ wall: seconds, monotonic: seconds, server: seconds, ...overrides });
+
+const PRO = { tier: "pro" };
+const ALPHA = { seat: "alpha" };
+
+const scenarios = [
+  {
+    name: "default_mode_refresh_lost_response_and_renewal",
+    description:
+      "Default (grace) mode with autoRenew. A one-hour session is refreshed by one check-in once a fifth of it is " +
+      "left; that check-in's first response is lost after the server recorded its nonce, so the retry needs a fresh " +
+      "nonce; the check-in answer has no variables, so the login's are kept. A sleep past the end of the session " +
+      "makes isAuthenticated() false before any tick; the next tick renews (the renewal's variables replace the old " +
+      "ones). A renewal refused with a definitive code ends the session, and nothing is checked after that.",
+    config: { onlineHeartbeat: false, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "login",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600, { appVariables: PRO, licenseVariables: ALPHA })],
+        expect: { login: true, requests: [validate], authenticated: true, appVariables: PRO, licenseVariables: ALPHA },
+      },
+      {
+        name: "a tick early in the session sends nothing",
+        advance: advance(60),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: true, failures: [] },
+      },
+      {
+        name: "a fifth of the session left: one check-in, its first response lost, variables kept",
+        advance: advance(2840),
+        action: "tick",
+        responses: [drop(), success(3600)],
+        expect: {
+          requests: [heartbeat, heartbeat],
+          authenticated: true,
+          appVariables: PRO,
+          licenseVariables: ALPHA,
+          failures: [],
+        },
+      },
+      {
+        name: "the refreshed session is not due again",
+        advance: advance(600),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: true, failures: [] },
+      },
+      {
+        name: "a sleep past the end of the session ends it before any tick",
+        advance: advance(7200, { monotonic: 0 }),
+        action: "none",
+        responses: [],
+        expect: { requests: [], authenticated: false, failures: [] },
+      },
+      {
+        name: "the next tick renews; the renewal's variables replace the old ones",
+        advance: advance(0),
+        action: "tick",
+        responses: [success(3600, { appVariables: { tier: "team" } })],
+        expect: {
+          requests: [renew],
+          authenticated: true,
+          appVariables: { tier: "team" },
+          licenseVariables: null,
+          failures: [],
+        },
+      },
+      {
+        name: "a renewal refused with a definitive code ends the session",
+        advance: advance(3700),
+        action: "tick",
+        responses: [error(403, "hwid_mismatch")],
+        expect: { requests: [renew], authenticated: false, failures: ["hwid_mismatch"] },
+      },
+      {
+        name: "nothing is checked after the session ended",
+        advance: advance(60),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: false, failures: [] },
+      },
+    ],
+  },
+  {
+    name: "online_check_ins_and_renewal",
+    description:
+      "Online check-ins with autoRenew. A check-in answered session_expired (an expired token, or one signed with " +
+      "a rotated secret) renews in the same tick and later check-ins use the renewed token. A lost check-in " +
+      "response is retried with a fresh nonce. A renewal that fails with a transient error keeps the session while " +
+      "its lifetime lasts and is reported as a transient failure; a definitive check-in answer ends the session.",
+    config: { onlineHeartbeat: true, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "login",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600, { appVariables: PRO, licenseVariables: ALPHA })],
+        expect: { login: true, requests: [validate], authenticated: true, appVariables: PRO, licenseVariables: ALPHA },
+      },
+      {
+        name: "a check-in without variables keeps the login's",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600)],
+        expect: { requests: [heartbeat], authenticated: true, appVariables: PRO, licenseVariables: ALPHA, failures: [] },
+      },
+      {
+        name: "a check-in answered session_expired renews in the same tick",
+        advance: advance(60),
+        action: "tick",
+        responses: [
+          error(401, "session_expired"),
+          success(3600, { appVariables: PRO, licenseVariables: { seat: "beta" } }),
+        ],
+        expect: {
+          requests: [heartbeat, renew],
+          authenticated: true,
+          appVariables: PRO,
+          licenseVariables: { seat: "beta" },
+          failures: [],
+        },
+      },
+      {
+        name: "the next check-in sends the renewed token",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600)],
+        expect: { requests: [heartbeat], authenticated: true, licenseVariables: { seat: "beta" }, failures: [] },
+      },
+      {
+        name: "a lost check-in response is retried with a fresh nonce",
+        advance: advance(60),
+        action: "tick",
+        responses: [drop(), success(3600)],
+        expect: { requests: [heartbeat, heartbeat], authenticated: true, failures: [] },
+      },
+      {
+        name: "a renewal failing with a transient error keeps the session while its lifetime lasts",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(401, "session_expired"), error(500, "system_error")],
+        expect: { requests: [heartbeat, renew], authenticated: true, failures: ["system_error"] },
+      },
+      {
+        name: "the next tick tries again",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(401, "session_expired"), success(3600)],
+        expect: { requests: [heartbeat, renew], authenticated: true, failures: [] },
+      },
+      {
+        name: "a definitive check-in answer ends the session",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(410, "revoked")],
+        expect: { requests: [heartbeat], authenticated: false, failures: ["revoked"] },
+      },
+    ],
+  },
+  {
+    name: "auto_renew_off_and_the_clocks",
+    description:
+      "autoRenew off: the default mode makes no request after login, as in 2.0.1. Setting the wall clock back does " +
+      "not stretch the session, because the monotonic clock keeps counting; once either clock says the lifetime is " +
+      "over, isAuthenticated() is false and the next tick reports session_expired.",
+    config: { onlineHeartbeat: false, heartbeatInterval: 60, autoRenew: false },
+    steps: [
+      {
+        name: "login",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600)],
+        expect: { login: true, requests: [validate], authenticated: true, appVariables: null, licenseVariables: null },
+      },
+      {
+        name: "the wall clock set back a day; without autoRenew nothing is sent",
+        advance: advance(3000, { wall: -86400 }),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: true, failures: [] },
+      },
+      {
+        name: "the monotonic clock still ends the session",
+        advance: advance(700, { wall: 0 }),
+        action: "none",
+        responses: [],
+        expect: { requests: [], authenticated: false, failures: [] },
+      },
+      {
+        name: "the next tick reports session_expired",
+        advance: advance(0),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: false, failures: ["session_expired"] },
+      },
+    ],
+  },
+  {
+    name: "login_responses",
+    description:
+      "A login whose signed session has no lifetime left is refused with session_expired. A login refused by the " +
+      "server reports the server's code. A login whose validate response is lost is retried with a fresh nonce and " +
+      "succeeds.",
+    config: { onlineHeartbeat: false, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "a session that is already over is refused",
+        advance: advance(0),
+        action: "login",
+        responses: [success(0)],
+        expect: { login: { error: "session_expired" }, requests: [validate], authenticated: false },
+      },
+      {
+        name: "a refused login reports the server's code",
+        advance: advance(10),
+        action: "login",
+        responses: [error(401, "invalid_key")],
+        expect: { login: { error: "invalid_key" }, requests: [validate], authenticated: false },
+      },
+      {
+        name: "a lost validate response is retried with a fresh nonce",
+        advance: advance(10),
+        action: "login",
+        responses: [drop(), success(3600)],
+        expect: { login: true, requests: [validate, validate], authenticated: true },
+      },
+    ],
+  },
+];
+
+const conventions = {
+  client:
+    "Configure the SDK with app.appId, app.appSecret, publicKey, an API base URL pointing at the fake server " +
+    "(plain http on 127.0.0.1), the scenario's config (heartbeatInterval in seconds, onlineHeartbeat, autoRenew), no " +
+    "ttlSeconds, no exit on failure, and a failure callback that records the code of each failure it receives. Each " +
+    "scenario starts with a new client and a new server. Log in with app.licenseKey.",
+  clocks:
+    "The SDK reads its wall clock and its monotonic clock (seconds) through a test hook. They start at " +
+    "clockStart.wall and clockStart.monotonic, and the server's clock at clockStart.wall. Before a step's action, " +
+    "add advance.wall to the SDK's wall clock, advance.monotonic to its monotonic clock and advance.server to the " +
+    "server's clock. A negative wall advance is the user setting the clock back; a wall advance with no monotonic " +
+    "advance is a machine asleep.",
+  actions:
+    "login: call the SDK's login with app.licenseKey and wait for it. tick: run one background check synchronously " +
+    "(the code the SDK's timer runs) and wait for it to finish; the timer itself must not fire during the scenario. " +
+    "none: nothing. A harness may shorten the SDK's retry delays through a test hook.",
+  server:
+    "Serves POST /auth/validate, /auth/heartbeat and /auth/renew. Each request is recorded (path and JSON body) and " +
+    "answered with the next entry of the current step's responses; with none left it answers 500 " +
+    "{status:'failed',error:'system_error'} and the step fails. Entries left over at the end of a step fail it too.",
+  responses: {
+    success:
+      "HTTP 200 {status:'success', payload, signature, keyId}. payload is standard base64 (with padding) of the JSON " +
+      "of {sessionToken, timestamp, expiresIn, sessionExpiresAt, nonce, requestId, hwid, licenseKey, " +
+      "licenseExpiresAt: null, maxHwidSlots: 1, hwidCount: 1}, plus appVariables and licenseVariables when the " +
+      "entry lists them. timestamp: the server clock as ISO 8601 UTC with milliseconds (2030-03-17T17:46:40.000Z). " +
+      "expiresIn: server clock + lifetimeSeconds, Unix seconds. sessionExpiresAt: expiresIn as ISO 8601. nonce and " +
+      "hwid: the request's. licenseKey: app.licenseKey. requestId: any unique string. sessionToken: base64url without " +
+      "padding of the JSON {appId, licenseKey, hwid, exp: expiresIn, n}, where n counts the scenario's success " +
+      "responses from 1, followed by '.scenario'. signature: standard base64 of the Ed25519 signature, made with the " +
+      "key whose seed is signingSeed, over the UTF-8 bytes of the payload string. keyId: keyId.",
+    error: "HTTP <status> with the JSON body {status:'failed', error:<error>}.",
+    drop: "Read the whole request, then close the connection without sending any response.",
+  },
+  expect: {
+    requests:
+      "Exactly these requests, in this order, during the step. path must match. Every key in fields must be in the " +
+      "JSON body with the value described; no key in absent may be in it; other keys are not checked. $appId, " +
+      "$appSecret, $licenseKey: the app values. $hwid: the hwid the SDK sent in the scenario's first request (every " +
+      "later $hwid equals it). $nonce: a string of 8 to 128 characters that no earlier request of the scenario " +
+      "carried, a dropped one included. $token: the sessionToken of the last success response the server sent before " +
+      "this request.",
+    login:
+      "On login steps: true when login succeeded, or {error: code} when it failed with that code (taken from the " +
+      "returned error, the failure callback or the SDK's last-failure accessor, whichever the SDK uses).",
+    authenticated: "isAuthenticated() after the action.",
+    appVariables:
+      "When present: the SDK's app variables after the action. null means none (null, nil, None or an empty map). " +
+      "All values are strings.",
+    licenseVariables: "As appVariables, for the license variables.",
+    failures:
+      "On tick and none steps: the codes the failure callback received during the step, in order (the server's " +
+      "error code, or the SDK's own code such as session_expired).",
+  },
+};
+
+const output = {
+  description:
+    "Cross-SDK behavioural scenarios for sessions: login, background checks, check-ins without variables, lost " +
+    "responses, the clocks and renewal. Generated by generate_session_scenario_vectors.mjs in the Node SDK; copy " +
+    "unmodified into every SDK repo.",
+  version: 1,
+  algorithm: "ed25519",
+  signingSeed: SEED.toString("base64"),
+  publicKey: publicKeyFromSeed(SEED).toString("base64"),
+  keyId: "scenario-signing-key",
+  app: { appId: "scenario-app", appSecret: "scenario-app-secret", licenseKey: "SCEN-ARIO-0001-KEYS" },
+  clockStart: { wall: 1900000000, monotonic: 1000 },
+  conventions,
+  scenarios,
+};
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+await writeFile(path.join(here, "session_scenario_vectors.json"), `${JSON.stringify(output, null, 2)}\n`);
+console.log("Wrote session_scenario_vectors.json");
