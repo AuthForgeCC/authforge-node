@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateKeyPairSync, sign as signEd25519 } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync, sign as signEd25519 } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -3025,3 +3025,212 @@ test("a retried request carries the X-AuthForge-SDK header too", async () => {
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// Shared session scenarios (session_scenario_vectors.json): the steps every
+// SDK runs, implementing the file's `conventions`, against a real server on
+// 127.0.0.1 that closes the connection after each answer
+// ---------------------------------------------------------------------------
+
+const scenarioVectors = JSON.parse(await readFile(path.join(here, "session_scenario_vectors.json"), "utf8"));
+
+/** The fake AuthForge server of the scenario conventions. */
+async function startScenarioServer(vectors) {
+  const seed = Buffer.from(vectors.signingSeed, "base64");
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const state = {
+    clock: vectors.clockStart.wall,
+    queue: [],
+    requests: [],
+    unanswerable: [],
+    successes: 0,
+    lastToken: null,
+  };
+  const send = (res, status, body) => {
+    res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+    res.end(JSON.stringify(body));
+  };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      let body = null;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        // recorded as null; the step's checks fail on it
+      }
+      state.requests.push({ path: req.url, body, tokenBefore: state.lastToken });
+      const entry = state.queue.shift();
+      if (entry === undefined) {
+        state.unanswerable.push(req.url);
+        send(res, 500, { status: "failed", error: "system_error" });
+        return;
+      }
+      if (entry.kind === "drop") {
+        // The whole request has been read; close without answering.
+        req.socket.destroy();
+        return;
+      }
+      if (entry.kind === "error") {
+        send(res, entry.status, { status: "failed", error: entry.error });
+        return;
+      }
+      state.successes += 1;
+      const expiresIn = state.clock + entry.lifetimeSeconds;
+      const claims = {
+        appId: vectors.app.appId,
+        licenseKey: vectors.app.licenseKey,
+        hwid: body.hwid,
+        exp: expiresIn,
+        n: state.successes,
+      };
+      const sessionToken = `${Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")}.scenario`;
+      const payloadObject = {
+        sessionToken,
+        timestamp: new Date(state.clock * 1000).toISOString(),
+        expiresIn,
+        sessionExpiresAt: new Date(expiresIn * 1000).toISOString(),
+        nonce: body.nonce,
+        requestId: `scenario-request-${state.successes}`,
+        hwid: body.hwid,
+        licenseKey: vectors.app.licenseKey,
+        licenseExpiresAt: null,
+        maxHwidSlots: 1,
+        hwidCount: 1,
+        ...(entry.appVariables ? { appVariables: entry.appVariables } : {}),
+        ...(entry.licenseVariables ? { licenseVariables: entry.licenseVariables } : {}),
+      };
+      const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
+      const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
+      state.lastToken = sessionToken;
+      send(res, 200, { status: "success", payload, signature, keyId: vectors.keyId });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    state,
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+/** `null`, `undefined` and an empty map all mean "no variables". */
+const variablesOrNull = (value) => (value && Object.keys(value).length > 0 ? value : null);
+
+for (const scenario of scenarioVectors.scenarios) {
+  test(`session scenario: ${scenario.name}`, async () => {
+    const vectors = scenarioVectors;
+    const { app } = vectors;
+    const server = await startScenarioServer(vectors);
+    let stepFailures = [];
+    const client = new AuthForgeClient({
+      appId: app.appId,
+      appSecret: app.appSecret,
+      publicKey: vectors.publicKey,
+      apiBaseUrl: server.url,
+      heartbeatInterval: scenario.config.heartbeatInterval,
+      onlineHeartbeat: scenario.config.onlineHeartbeat,
+      autoRenew: scenario.config.autoRenew,
+      exitOnFailure: false,
+      onFailure: (reason, error) => stepFailures.push(error?.code ?? error?.message),
+    });
+    const clocks = { wall: vectors.clockStart.wall, monotonic: vectors.clockStart.monotonic };
+    client._wallClock = () => clocks.wall;
+    client._monotonicClock = () => clocks.monotonic;
+    client._sleep = async () => {};
+    client._startHeartbeatOnce = () => {};
+    let scenarioHwid = null;
+    try {
+      for (const [index, step] of scenario.steps.entries()) {
+        const where = `${scenario.name}, step ${index + 1} (${step.name})`;
+        clocks.wall += step.advance.wall;
+        clocks.monotonic += step.advance.monotonic;
+        server.state.clock += step.advance.server;
+        server.state.queue = [...(step.responses ?? [])];
+        const firstRequest = server.state.requests.length;
+        stepFailures = [];
+
+        let loginResult = null;
+        if (step.action === "login") {
+          loginResult = await client.login(app.licenseKey);
+        } else if (step.action === "tick") {
+          await client._heartbeatTick();
+        } else {
+          assert.equal(step.action, "none", `${where}: unknown action`);
+        }
+
+        const stepRequests = server.state.requests.slice(firstRequest);
+        const expected = step.expect.requests ?? [];
+        assert.deepEqual(server.state.unanswerable, [], `${where}: a request with no response left`);
+        assert.deepEqual(server.state.queue, [], `${where}: responses left over`);
+        assert.deepEqual(
+          stepRequests.map((r) => r.path),
+          expected.map((r) => r.path),
+          `${where}: requests`,
+        );
+        for (const [i, want] of expected.entries()) {
+          const got = stepRequests[i];
+          const at = `${where}, request ${i + 1} (${want.path})`;
+          assert.ok(got.body && typeof got.body === "object", `${at}: JSON body`);
+          scenarioHwid ??= server.state.requests[0].body.hwid;
+          const earlierNonces = new Set(server.state.requests.slice(0, firstRequest + i).map((r) => r.body?.nonce));
+          for (const [key, value] of Object.entries(want.fields)) {
+            assert.ok(Object.hasOwn(got.body, key), `${at}: ${key} is missing`);
+            const actual = got.body[key];
+            if (value === "$appId") assert.equal(actual, app.appId, `${at}: ${key}`);
+            else if (value === "$appSecret") assert.equal(actual, app.appSecret, `${at}: ${key}`);
+            else if (value === "$licenseKey") assert.equal(actual, app.licenseKey, `${at}: ${key}`);
+            else if (value === "$hwid") assert.equal(actual, scenarioHwid, `${at}: ${key}`);
+            else if (value === "$token") assert.equal(actual, got.tokenBefore, `${at}: ${key}`);
+            else if (value === "$nonce") {
+              assert.equal(typeof actual, "string", `${at}: ${key}`);
+              assert.ok(actual.length >= 8 && actual.length <= 128, `${at}: ${key} length`);
+              assert.ok(!earlierNonces.has(actual), `${at}: ${key} was sent before`);
+            } else assert.deepEqual(actual, value, `${at}: ${key}`);
+          }
+          for (const key of want.absent ?? []) {
+            assert.ok(!Object.hasOwn(got.body, key), `${at}: ${key} must be absent`);
+          }
+        }
+
+        if (Object.hasOwn(step.expect, "login")) {
+          if (step.expect.login === true) {
+            assert.equal(loginResult, true, `${where}: login`);
+          } else {
+            assert.equal(loginResult, false, `${where}: login`);
+            assert.equal(stepFailures.at(-1), step.expect.login.error, `${where}: login error (callback)`);
+            assert.equal(client.getLastFailure()?.code, step.expect.login.error, `${where}: login error (getLastFailure)`);
+          }
+        }
+        if (Object.hasOwn(step.expect, "authenticated")) {
+          assert.equal(client.isAuthenticated(), step.expect.authenticated, `${where}: authenticated`);
+        }
+        if (Object.hasOwn(step.expect, "appVariables")) {
+          assert.deepEqual(variablesOrNull(client.getAppVariables()), step.expect.appVariables, `${where}: appVariables`);
+        }
+        if (Object.hasOwn(step.expect, "licenseVariables")) {
+          assert.deepEqual(
+            variablesOrNull(client.getLicenseVariables()),
+            step.expect.licenseVariables,
+            `${where}: licenseVariables`,
+          );
+        }
+        if (Object.hasOwn(step.expect, "failures")) {
+          assert.deepEqual(stepFailures, step.expect.failures, `${where}: failures`);
+        }
+      }
+      assert.equal(scenarioHwid, client.getHwid());
+    } finally {
+      client.logout();
+      await server.close();
+    }
+  });
+}
