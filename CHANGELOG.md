@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Package
+
+- The npm package includes `AGENTS.md`, the reference for AI coding agents, next to the README, so an agent finds it in `node_modules/@authforgecc/sdk/`.
+
 ## 3.0.1
 
 ### Package

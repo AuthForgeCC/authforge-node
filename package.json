@@ -26,6 +26,7 @@
     "authforge.mjs",
     "authforge.d.ts",
     "README.md",
+    "AGENTS.md",
     "LICENSE"
   ],
   "keywords": [
