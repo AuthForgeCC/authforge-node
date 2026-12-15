@@ -2683,6 +2683,39 @@ test("macOS HWID comes from IOPlatformUUID and is stable", { skip: process.platf
   assert.notEqual(first, new AuthForgeClient({ ...options, appId: "other-app" }).getHwid());
 });
 
+// Reinstall safety (P1-23): a reinstalled app is a fresh process, possibly from
+// a new install folder and started from another working directory. It must
+// send the same HWID, or the reinstall takes a second seat.
+test("reinstall: two fresh clients, a new install folder and another working directory give the same HWID", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+  const options = { appId: "reinstall-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+  const first = new AuthForgeClient(options);
+  const second = new AuthForgeClient(options);
+  assert.equal(second.getHwid(), first.getHwid());
+  assert.equal(second.getHwidSource(), first.getHwidSource());
+
+  // The SDK copied into another folder, as a reinstall to a new location would
+  // put it, run in a new process whose working directory is a third folder.
+  const installDir = await mkdtemp(path.join(os.tmpdir(), "authforge-reinstall-install-"));
+  const workDir = await mkdtemp(path.join(os.tmpdir(), "authforge-reinstall-cwd-"));
+  try {
+    const copy = path.join(installDir, "authforge.mjs");
+    await writeFile(copy, await readFile(path.join(here, "authforge.mjs")));
+    const script = [
+      `import { AuthForgeClient } from ${JSON.stringify(pathToFileURL(copy).href)};`,
+      `const client = new AuthForgeClient(${JSON.stringify(options)});`,
+      "process.stdout.write(JSON.stringify({ hwid: client.getHwid(), source: client.getHwidSource() }));",
+    ].join("\n");
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: workDir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), { hwid: first.getHwid(), source: first.getHwidSource() });
+  } finally {
+    await rm(installDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Signed responses from a mock server that mirrors the real payload shapes
 // ---------------------------------------------------------------------------
