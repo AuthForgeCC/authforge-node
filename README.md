@@ -1,6 +1,6 @@
 # AuthForge Node.js SDK
 
-Official Node.js SDK for [AuthForge](https://authforge.cc): credit-based license key authentication with Ed25519-verified responses.
+Official Node.js SDK for [AuthForge](https://authforge.cc): software licensing with license keys, HWID locking and Ed25519-verified responses.
 
 **Zero dependencies.** Node.js built-ins only. Works on Node.js 18+.
 

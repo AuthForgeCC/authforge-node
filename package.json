@@ -1,7 +1,7 @@
 {
   "name": "@authforgecc/sdk",
   "version": "3.0.0",
-  "description": "Official AuthForge SDK for Node.js — credit-based license key authentication with Ed25519-verified responses",
+  "description": "Official AuthForge SDK for Node.js: software licensing with license keys, HWID locking and Ed25519-verified responses",
   "type": "module",
   "main": "authforge.mjs",
   "types": "authforge.d.ts",
@@ -33,6 +33,7 @@
     "license",
     "licensing",
     "hwid",
-    "authentication"
+    "license-key",
+    "software-licensing"
   ]
 }
