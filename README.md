@@ -29,6 +29,7 @@ Everything in this list ships in `authforge.mjs` today:
 - **HWID**: derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine.
 - **`hwidOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `hwidCount` / `maxHwidSlots` are surfaced on the result. A shared (unlimited-seat) key skips per-device binding.
+- **Update windows**: `getUpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Grace period by default, optional online check-ins** (see [Grace period, online check-ins and renewal](#grace-period-online-check-ins-and-renewal)).
 - **Offline license files (`.authforge`)**: `loginFromFile()` / `verifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `activateOffline()` exchanges a license key for a lifetime, HWID-bound `.authforge` file in one call, verifies it locally and saves it atomically.
@@ -258,6 +259,27 @@ It resolves `true`. On failure it rejects with an `AuthForgeError`, never calls 
 
 The server's `hwid_mismatch` (no free seat) and `offline_file_rejected` with `hwid_mismatch` in the message (a file for another machine) are deliberately different codes.
 
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```js
+const BUILD_DATE = "2027-02-10T00:00:00Z"; // written into the app by your build
+
+if (await client.login(licenseKey)) {
+  const updatesUntil = client.getUpdatesUntil(); // ISO 8601 string, or null: the license has no window
+  if (updatesUntil !== null && Date.parse(BUILD_DATE) > Date.parse(updatesUntil)) {
+    // This build is newer than the customer's update window:
+    // point them at the renewal, or at the last version they are entitled to.
+  }
+}
+```
+
+- `getUpdatesUntil()` reads the latest signed payload: the login, a renewal, and every check-in. With `onlineHeartbeat: true` a renewed subscription reaches a running app at its next check-in.
+- `validateLicense()` returns it as `updatesUntil` on a successful result; the field is absent when the license has no window.
+- In an offline file it is the value at the time the file was made (`getOfflineLicense().updatesUntil`, also `getUpdatesUntil()`). A later renewal reaches that machine only with a new file.
+- `null` means the license has no window, not that it has ended. The usual reading is "no limit".
+
 ## Migrating from heartbeatMode
 
 `heartbeatMode` is deprecated. It still works, but constructing a client with it emits a `DeprecationWarning`.
@@ -307,6 +329,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `logout()` | `void` | Stops background checks and clears all session/auth state |
 | `isAuthenticated()` | `boolean` | `true` while the session is valid: an online one whose signed lifetime has not run out by the local clocks, or an offline file before its `expiresAt`. Checked when called; never calls `onFailure` |
 | `getSessionData()` | `Record<string, unknown> \| null` | Latest decoded signed payload (login, renewal, or the last check-in, which carries no variables) |
+| `getUpdatesUntil()` | `string \| null` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `null` when the license has none. Informational: see [Update windows](#update-windows) |
 | `getAppVariables()` | `Record<string, unknown> \| null` | App-scoped variables map from login or the last renewal; kept across check-ins |
 | `getLicenseVariables()` | `Record<string, unknown> \| null` | License-scoped variables map from login or the last renewal; kept across check-ins |
 

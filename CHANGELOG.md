@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `getUpdatesUntil()`: the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `null` when the license has none. `validateLicense()` returns it as `updatesUntil` on a successful result, and `verifyLicenseFile()` and `getOfflineLicense()` report it for an offline file. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
+- The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
+
 ### Package
 
 - The npm package includes `AGENTS.md`, the reference for AI coding agents, next to the README, so an agent finds it in `node_modules/@authforgecc/sdk/`.

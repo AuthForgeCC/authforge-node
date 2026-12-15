@@ -105,6 +105,12 @@ export type ValidateLicenseSuccess = {
   sessionExpiresAt?: string;
   /** ISO 8601 license expiry; `null` when key is lifetime (explicit JSON null). */
   licenseExpiresAt?: string | null;
+  /**
+   * ISO 8601 end of the license's update window; absent when the license has
+   * none. Compare it with your build's date to decide whether this customer
+   * is entitled to the version. The SDK decides nothing from it.
+   */
+  updatesUntil?: string;
   maxHwidSlots?: number;
   hwidCount?: number;
   licenseLabel?: string;
@@ -200,6 +206,8 @@ export interface OfflineLicense {
   hwidPolicy: OfflineHwidPolicy;
   label?: string;
   licenseExpiresAt?: string | null;
+  /** ISO 8601 end of the license's update window when the file was made; absent when it had none. */
+  updatesUntil?: string;
   licenseVariables: VariableMap | null;
   appVariables: VariableMap | null;
   /** Full decoded payload (forward-compatible: unknown fields preserved). */
@@ -335,6 +343,8 @@ export interface OfflineLicenseSummary {
   hwidPolicy: OfflineHwidPolicy;
   label?: string;
   licenseExpiresAt?: string | null;
+  /** ISO 8601 end of the license's update window when the file was made; absent when it had none. */
+  updatesUntil?: string;
 }
 
 export declare class AuthForgeClient {
@@ -466,6 +476,16 @@ export declare class AuthForgeClient {
    * variables through `getAppVariables()` / `getLicenseVariables()`.
    */
   getSessionData(): SessionData | null;
+  /**
+   * The end of the license's update window (ISO 8601), or `null` when the
+   * license has none or the client holds no session. It comes from the latest
+   * signed payload: a login, a renewal, a check-in (so it follows a renewal
+   * of the customer's subscription while the app runs with online check-ins),
+   * or the offline file, where it is the value at the time the file was made.
+   * The SDK decides nothing from it: a license whose window has ended logs in
+   * like any other. Compare it with the date of your build.
+   */
+  getUpdatesUntil(): string | null;
   /** App variables from the last login or renewal (or offline file); kept across check-ins. */
   getAppVariables(): VariableMap | null;
   /** License variables from the last login or renewal (or offline file); kept across check-ins. */

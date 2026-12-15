@@ -50,6 +50,12 @@ const advance = (seconds, overrides = {}) => ({ wall: seconds, monotonic: second
 
 const PRO = { tier: "pro" };
 const ALPHA = { seat: "alpha" };
+// Ends of an update window (`updatesUntil`). The scenario clock starts in
+// 2030, so the first lies ahead of it, the second is a renewal's later date
+// and the third ended long ago.
+const UPDATES_UNTIL = "2030-09-01T00:00:00.000Z";
+const UPDATES_RENEWED = "2031-09-01T00:00:00.000Z";
+const UPDATES_ENDED = "2020-01-01T00:00:00.000Z";
 
 const scenarios = [
   {
@@ -247,6 +253,46 @@ const scenarios = [
     ],
   },
   {
+    name: "update_window",
+    description:
+      "The end of the license's update window (updatesUntil) follows the latest signed payload. A login reports " +
+      "it. A check-in that carries a later date replaces it, which is how a renewal reaches a running app. A " +
+      "check-in without it means the license has no window any more. A window that ended long ago is reported " +
+      "like any other and ends nothing: the SDK takes no decision from the date. Variables are not touched by " +
+      "any of this.",
+    config: { onlineHeartbeat: true, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "login reports the window",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600, { appVariables: PRO, updatesUntil: UPDATES_UNTIL })],
+        expect: { login: true, requests: [validate], authenticated: true, appVariables: PRO, updatesUntil: UPDATES_UNTIL },
+      },
+      {
+        name: "a check-in with a later date replaces it",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600, { updatesUntil: UPDATES_RENEWED })],
+        expect: { requests: [heartbeat], authenticated: true, appVariables: PRO, updatesUntil: UPDATES_RENEWED, failures: [] },
+      },
+      {
+        name: "a check-in without it leaves no window",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600)],
+        expect: { requests: [heartbeat], authenticated: true, appVariables: PRO, updatesUntil: null, failures: [] },
+      },
+      {
+        name: "a window that has ended is reported and ends nothing",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600, { updatesUntil: UPDATES_ENDED })],
+        expect: { requests: [heartbeat], authenticated: true, appVariables: PRO, updatesUntil: UPDATES_ENDED, failures: [] },
+      },
+    ],
+  },
+  {
     name: "login_responses",
     description:
       "A login whose signed session has no lifetime left is refused with session_expired. A login refused by the " +
@@ -273,7 +319,7 @@ const scenarios = [
         advance: advance(10),
         action: "login",
         responses: [drop(), success(3600)],
-        expect: { login: true, requests: [validate, validate], authenticated: true },
+        expect: { login: true, requests: [validate, validate], authenticated: true, updatesUntil: null },
       },
     ],
   },
@@ -303,8 +349,8 @@ const conventions = {
     success:
       "HTTP 200 {status:'success', payload, signature, keyId}. payload is standard base64 (with padding) of the JSON " +
       "of {sessionToken, timestamp, expiresIn, sessionExpiresAt, nonce, requestId, hwid, licenseKey, " +
-      "licenseExpiresAt: null, maxHwidSlots: 1, hwidCount: 1}, plus appVariables and licenseVariables when the " +
-      "entry lists them. timestamp: the server clock as ISO 8601 UTC with milliseconds (2030-03-17T17:46:40.000Z). " +
+      "licenseExpiresAt: null, maxHwidSlots: 1, hwidCount: 1}, plus updatesUntil, appVariables and " +
+      "licenseVariables when the entry lists them. timestamp: the server clock as ISO 8601 UTC with milliseconds (2030-03-17T17:46:40.000Z). " +
       "expiresIn: server clock + lifetimeSeconds, Unix seconds. sessionExpiresAt: expiresIn as ISO 8601. nonce and " +
       "hwid: the request's. licenseKey: app.licenseKey. requestId: any unique string. sessionToken: base64url without " +
       "padding of the JSON {appId, licenseKey, hwid, exp: expiresIn, n}, where n counts the scenario's success " +
@@ -329,6 +375,9 @@ const conventions = {
       "When present: the SDK's app variables after the action. null means none (null, nil, None or an empty map). " +
       "All values are strings.",
     licenseVariables: "As appVariables, for the license variables.",
+    updatesUntil:
+      "When present: what the SDK reports as the end of the license's update window after the action (its " +
+      "getUpdatesUntil accessor, or the updatesUntil of its session data). null means it reports none.",
     failures:
       "On tick and none steps: the codes the failure callback received during the step, in order (the server's " +
       "error code, or the SDK's own code such as session_expired).",
@@ -338,7 +387,7 @@ const conventions = {
 const output = {
   description:
     "Cross-SDK behavioural scenarios for sessions: login, background checks, check-ins without variables, lost " +
-    "responses, the clocks and renewal. Generated by generate_session_scenario_vectors.mjs in the Node SDK; copy " +
+    "responses, the clocks, renewal and the update window. Generated by generate_session_scenario_vectors.mjs in the Node SDK; copy " +
     "unmodified into every SDK repo.",
   version: 1,
   algorithm: "ed25519",

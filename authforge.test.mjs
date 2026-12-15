@@ -1700,6 +1700,50 @@ test("offline vectors: every case verifies to the expected result", async () => 
       assert.equal(result.payloadBase64, c.payloadBase64);
       assert.equal(result.signatureBase64, c.signatureBase64);
     }
+    if (Object.hasOwn(c, "expectUpdatesUntil")) {
+      assert.equal(result.ok, true, c.name);
+      if (c.expectUpdatesUntil === null) {
+        assert.equal(Object.hasOwn(result.license, "updatesUntil"), false, `${c.name}: no update window`);
+      } else {
+        assert.equal(result.license.updatesUntil, c.expectUpdatesUntil, `${c.name}: updatesUntil`);
+      }
+    }
+  }
+  // The update-window cases are there, so the checks above ran.
+  assert.equal(vectors.cases.filter((c) => Object.hasOwn(c, "expectUpdatesUntil")).length, 5);
+});
+
+test("an offline session reports the file's update window, also one that has ended", async () => {
+  const vectors = await readOfflineVectors();
+  for (const name of ["good_updates_until", "good_updates_until_ended", "good_updates_until_not_a_string", "good_bound"]) {
+    const c = vectors.cases.find((item) => item.name === name);
+    const failures = [];
+    const client = new AuthForgeClient({
+      appId: c.appId,
+      appSecret: "",
+      publicKey: c.publicKey,
+      hwidOverride: c.hwid,
+      onFailure: (reason, error) => failures.push([reason, error?.message]),
+    });
+    // The vector's clock, so the test does not stop working when the file expires.
+    client._wallClock = () => Date.parse(c.now) / 1000;
+    assert.equal(client.getUpdatesUntil(), null, `${name}: before login`);
+
+    assert.equal(client.verifyLicenseFile(c.file, { now: new Date(c.now) }).ok, true, name);
+    assert.equal(client.getUpdatesUntil(), null, `${name}: verifying a file starts no session`);
+
+    assert.equal(client.loginFromFile(c.file), true, name);
+    assert.deepEqual(failures, [], name);
+    assert.equal(client.isAuthenticated(), true, name);
+    assert.equal(client.getUpdatesUntil(), c.expectUpdatesUntil, name);
+    if (c.expectUpdatesUntil === null) {
+      assert.equal(Object.hasOwn(client.getOfflineLicense(), "updatesUntil"), false, name);
+    } else {
+      assert.equal(client.getOfflineLicense().updatesUntil, c.expectUpdatesUntil, name);
+    }
+
+    client.logout();
+    assert.equal(client.getUpdatesUntil(), null, `${name}: after logout`);
   }
 });
 
@@ -2813,6 +2857,57 @@ function decodeAppliedPayload(client) {
   return JSON.parse(Buffer.from(client._rawPayloadB64, "base64").toString("utf8"));
 }
 
+test("validateLicense and login report updatesUntil when the signed payload has one, and only then", async () => {
+  await withMockAuthForge(async (mock) => {
+    const { client, failures } = mockClient(mock);
+    try {
+      // No window on the license: the field is absent, not null.
+      const plain = await client.validateLicense(MOCK_LICENSE_KEY);
+      assert.equal(plain.valid, true);
+      assert.equal(Object.hasOwn(plain, "updatesUntil"), false);
+
+      mock.editValidatePayload = (payload) => ({ ...payload, updatesUntil: "2027-03-01T00:00:00.000Z" });
+      const withWindow = await client.validateLicense(MOCK_LICENSE_KEY);
+      assert.equal(withWindow.valid, true);
+      assert.equal(withWindow.updatesUntil, "2027-03-01T00:00:00.000Z");
+      // validateLicense starts no session, so the client itself reports nothing.
+      assert.equal(client.getUpdatesUntil(), null);
+
+      // A window that ended long ago: the license validates and logs in as any other.
+      mock.editValidatePayload = (payload) => ({ ...payload, updatesUntil: "2020-01-01T00:00:00.000Z" });
+      const ended = await client.validateLicense(MOCK_LICENSE_KEY);
+      assert.equal(ended.valid, true);
+      assert.equal(ended.updatesUntil, "2020-01-01T00:00:00.000Z");
+      assert.equal(await client.login(MOCK_LICENSE_KEY), true);
+      assert.equal(client.isAuthenticated(), true);
+      assert.equal(client.getUpdatesUntil(), "2020-01-01T00:00:00.000Z");
+
+      // A check-in is the latest signed payload: its date replaces the login's.
+      mock.editHeartbeatPayload = (payload) => ({ ...payload, updatesUntil: "2028-03-01T00:00:00.000Z" });
+      await client._heartbeatTick();
+      assert.equal(client.getUpdatesUntil(), "2028-03-01T00:00:00.000Z");
+      mock.editHeartbeatPayload = (payload) => payload;
+      await client._heartbeatTick();
+      assert.equal(client.getUpdatesUntil(), null);
+      assert.equal(client.isAuthenticated(), true);
+
+      // Anything but a non-empty string is no window.
+      for (const bad of ["", null, 1803340800, { date: "2027-03-01" }]) {
+        mock.editValidatePayload = (payload) => ({ ...payload, updatesUntil: bad });
+        const result = await client.validateLicense(MOCK_LICENSE_KEY);
+        assert.equal(result.valid, true);
+        assert.equal(Object.hasOwn(result, "updatesUntil"), false, JSON.stringify(bad));
+      }
+      assert.deepEqual(failures, []);
+
+      client.logout();
+      assert.equal(client.getUpdatesUntil(), null);
+    } finally {
+      client.logout();
+    }
+  });
+});
+
 test("an online check-in without variables keeps the variables from login", async () => {
   await withMockAuthForge(async (mock) => {
     mock.appVariables = { tier: "pro" };
@@ -3135,6 +3230,7 @@ async function startScenarioServer(vectors) {
         licenseExpiresAt: null,
         maxHwidSlots: 1,
         hwidCount: 1,
+        ...(entry.updatesUntil ? { updatesUntil: entry.updatesUntil } : {}),
         ...(entry.appVariables ? { appVariables: entry.appVariables } : {}),
         ...(entry.licenseVariables ? { licenseVariables: entry.licenseVariables } : {}),
       };
@@ -3255,6 +3351,10 @@ for (const scenario of scenarioVectors.scenarios) {
             step.expect.licenseVariables,
             `${where}: licenseVariables`,
           );
+        }
+        if (Object.hasOwn(step.expect, "updatesUntil")) {
+          assert.equal(client.getUpdatesUntil(), step.expect.updatesUntil, `${where}: updatesUntil`);
+          assert.equal(client.getSessionData()?.updatesUntil ?? null, step.expect.updatesUntil, `${where}: session data`);
         }
         if (Object.hasOwn(step.expect, "failures")) {
           assert.deepEqual(stepFailures, step.expect.failures, `${where}: failures`);

@@ -159,6 +159,19 @@ function checkApiBaseUrl(apiBaseUrl) {
 }
 
 /**
+ * The `updatesUntil` of a signed payload (a login, renewal or check-in answer,
+ * or an offline license file): the end of the license's update window as the
+ * server signed it, an ISO 8601 string. `undefined` when the license has no
+ * window, which is also what a value that is not a non-empty string counts
+ * as. The SDK reports it and decides nothing from it: a license whose window
+ * has ended logs in like any other.
+ */
+function updatesUntilFrom(payload) {
+  const value = payload?.updatesUntil;
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/**
  * Unix seconds from a signed `timestamp` / `licenseExpiresAt`: an ISO 8601
  * string, or a number of seconds. `null` when the value is not usable.
  */
@@ -521,6 +534,7 @@ export function verifyLicenseFile({ file, appId, publicKey, hwid = null, now = u
     if (!local || !payload.hwid.hwids.includes(local)) return { ok: false, error: "hwid_mismatch" };
   }
 
+  const updatesUntil = updatesUntilFrom(payload);
   return {
     ok: true,
     license: {
@@ -533,6 +547,7 @@ export function verifyLicenseFile({ file, appId, publicKey, hwid = null, now = u
       hwidPolicy: payload.hwid.mode === "bound" ? { mode: "bound", hwids: [...payload.hwid.hwids] } : { mode: "any" },
       ...(typeof payload.label === "string" ? { label: payload.label } : {}),
       ...(Object.hasOwn(payload, "licenseExpiresAt") ? { licenseExpiresAt: payload.licenseExpiresAt ?? null } : {}),
+      ...(updatesUntil !== undefined ? { updatesUntil } : {}),
       licenseVariables: cloneObject(payload.licenseVariables),
       appVariables: cloneObject(payload.appVariables),
       payload: { ...payload },
@@ -1150,6 +1165,7 @@ export class AuthForgeClient {
       hwidPolicy: license.hwidPolicy,
       ...(license.label !== undefined ? { label: license.label } : {}),
       ...(license.licenseExpiresAt !== undefined ? { licenseExpiresAt: license.licenseExpiresAt } : {}),
+      ...(license.updatesUntil !== undefined ? { updatesUntil: license.updatesUntil } : {}),
     };
     this._authenticated = true;
     this._lastFailure = null;
@@ -1313,6 +1329,14 @@ export class AuthForgeClient {
 
   getSessionData() {
     return this._sessionData ? { ...this._sessionData } : null;
+  }
+
+  /**
+   * The end of the license's update window, from the latest signed payload
+   * the client holds (login, renewal, check-in or offline file), or `null`.
+   */
+  getUpdatesUntil() {
+    return updatesUntilFrom(this._sessionData) ?? null;
   }
 
   getAppVariables() {
@@ -1649,6 +1673,7 @@ export class AuthForgeClient {
         keyId: parsed.keyId,
         ...(parsed.sessionExpiresAt !== undefined ? { sessionExpiresAt: parsed.sessionExpiresAt } : {}),
         ...(parsed.licenseExpiresAt !== undefined ? { licenseExpiresAt: parsed.licenseExpiresAt } : {}),
+        ...(parsed.updatesUntil !== undefined ? { updatesUntil: parsed.updatesUntil } : {}),
         ...(parsed.maxHwidSlots !== undefined ? { maxHwidSlots: parsed.maxHwidSlots } : {}),
         ...(parsed.hwidCount !== undefined ? { hwidCount: parsed.hwidCount } : {}),
         ...(parsed.licenseLabel !== undefined ? { licenseLabel: parsed.licenseLabel } : {}),
@@ -1721,6 +1746,10 @@ export class AuthForgeClient {
     if (Object.hasOwn(payloadObject, "licenseExpiresAt")) {
       const le = payloadObject.licenseExpiresAt;
       extra.licenseExpiresAt = typeof le === "string" ? le : null;
+    }
+    const updatesUntil = updatesUntilFrom(payloadObject);
+    if (updatesUntil !== undefined) {
+      extra.updatesUntil = updatesUntil;
     }
     if (payloadObject.maxHwidSlots !== undefined && payloadObject.maxHwidSlots !== null) {
       const n = Number.parseInt(String(payloadObject.maxHwidSlots), 10);

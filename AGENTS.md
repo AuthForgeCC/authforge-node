@@ -153,6 +153,7 @@ The client exposes `onlineHeartbeat` (boolean, the effective policy) and keeps a
 | `logout()` | `void` | Stops background checks and clears session state |
 | `isAuthenticated()` | `boolean` | Whether the session is valid now: an online session whose signed lifetime has not run out (local clocks), or an offline file before its `expiresAt`. A pure query |
 | `getSessionData()` | `Record<string, unknown> \| null` | Decoded signed payload map |
+| `getUpdatesUntil()` | `string \| null` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `null` when the license has none. The SDK decides nothing from it |
 | `getAppVariables()` | `Record<string, unknown> \| null` | App-scoped variables (from login or the last renewal) |
 | `getLicenseVariables()` | `Record<string, unknown> \| null` | License-scoped variables (from login or the last renewal) |
 
@@ -183,6 +184,19 @@ Heartbeat failure classification (`AuthForgeError.transient` / `isTransientError
 const varsMap = client.getLicenseVariables() ?? {};
 const tier = varsMap.tier;
 ```
+
+### Update window (paid upgrades, a year of updates; only when asked)
+
+A license can carry `updatesUntil`, the date up to which the customer gets new versions. It is signed and reported; the SDK never refuses a license because of it. Gate on it only when the user asks for paid upgrades or an update window, and compare it with a build date the build writes into the app, never with the current time:
+
+```js
+const updatesUntil = client.getUpdatesUntil(); // after login(), loginFromFile() or activateOffline()
+if (updatesUntil !== null && Date.parse(BUILD_DATE) > Date.parse(updatesUntil)) {
+  // this build is outside the customer's update window
+}
+```
+
+`null` means the license has no window (do not treat it as ended). `validateLicense()` returns the same value as `updatesUntil` on a successful result.
 
 ### Graceful shutdown
 

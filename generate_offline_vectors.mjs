@@ -55,6 +55,9 @@ const NOW = "2026-09-11T12:00:00.000Z";
 const ISSUED_AT = "2026-09-11T11:00:00.000Z";
 const FUTURE = "2027-01-01T00:00:00.000Z";
 const PAST = "2026-09-11T11:59:59.000Z";
+// Ends of an update window (`updatesUntil`): one after NOW, one long before it.
+const UPDATES_UNTIL = "2027-03-01T00:00:00.000Z";
+const UPDATES_ENDED = "2020-01-01T00:00:00.000Z";
 
 function wrap64(value) {
   const lines = [];
@@ -113,6 +116,15 @@ function basePayload(overrides = {}) {
   };
 }
 
+/**
+ * A payload that carries `updatesUntil` where the server writes it: after
+ * `licenseExpiresAt`, before the variable snapshots.
+ */
+function windowPayload(jti, updatesUntil) {
+  const { licenseVariables, appVariables, ...head } = basePayload({ jti });
+  return { ...head, updatesUntil, licenseVariables, appVariables };
+}
+
 function tamperBody(file, payloadBase64) {
   // Flip one character inside the base64 body so the signature no longer matches.
   const firstLine = payloadBase64.slice(0, 64);
@@ -162,6 +174,12 @@ function build() {
     hwid: { mode: "bound", hwids: [HWID] },
   });
 
+  const windowJti = (n) => `00000000-0000-4000-8000-0000000000${n}`;
+  const withWindow = mint(windowPayload(windowJti("0b"), UPDATES_UNTIL));
+  const windowEnded = mint(windowPayload(windowJti("0c"), UPDATES_ENDED));
+  const windowNumber = mint(windowPayload(windowJti("0d"), 1803340800));
+  const windowEmpty = mint(windowPayload(windowJti("0e"), ""));
+
   const common = { appId: APP_ID, publicKey: SIGNING.rawPublicKeyBase64, hwid: HWID, now: NOW };
 
   const cases = [
@@ -174,6 +192,7 @@ function build() {
       payloadBase64: good.payloadBase64,
       signatureBase64: good.signatureBase64,
       payload: basePayload(),
+      expectUpdatesUntil: null,
     },
     {
       name: "good_bound_second_hwid",
@@ -205,6 +224,41 @@ function build() {
       ...common,
       file: minimal.file,
       expect: "ok",
+    },
+    {
+      name: "good_updates_until",
+      description: "The payload carries updatesUntil, the end of the license's update window; the verified license reports it.",
+      ...common,
+      file: withWindow.file,
+      expect: "ok",
+      payloadBase64: withWindow.payloadBase64,
+      signatureBase64: withWindow.signatureBase64,
+      payload: windowPayload(windowJti("0b"), UPDATES_UNTIL),
+      expectUpdatesUntil: UPDATES_UNTIL,
+    },
+    {
+      name: "good_updates_until_ended",
+      description: "An update window that ended years before now. The file still verifies: the date is reported, and nothing is decided from it.",
+      ...common,
+      file: windowEnded.file,
+      expect: "ok",
+      expectUpdatesUntil: UPDATES_ENDED,
+    },
+    {
+      name: "good_updates_until_not_a_string",
+      description: "updatesUntil is a number. The file still verifies and the license reports no update window.",
+      ...common,
+      file: windowNumber.file,
+      expect: "ok",
+      expectUpdatesUntil: null,
+    },
+    {
+      name: "good_updates_until_empty",
+      description: "updatesUntil is an empty string. The file still verifies and the license reports no update window.",
+      ...common,
+      file: windowEmpty.file,
+      expect: "ok",
+      expectUpdatesUntil: null,
     },
     {
       name: "good_crlf_rewrapped_with_junk",
@@ -332,7 +386,7 @@ function build() {
     format: "authforge-license-file",
     version: 1,
     description:
-      "Cross-SDK conformance vectors for offline .authforge license files. Verify order: bad_armor -> bad_signature -> unsupported_version -> malformed_payload -> wrong_app -> expired -> hwid_mismatch. Signature is Ed25519 over the UTF-8 bytes of the base64 payload string.",
+      "Cross-SDK conformance vectors for offline .authforge license files. Verify order: bad_armor -> bad_signature -> unsupported_version -> malformed_payload -> wrong_app -> expired -> hwid_mismatch. Signature is Ed25519 over the UTF-8 bytes of the base64 payload string. A case with expectUpdatesUntil: the verified license must report that update-window end (the payload's updatesUntil); null means it must report none.",
     keys: {
       signingPublicKey: SIGNING.rawPublicKeyBase64,
       wrongPublicKey: WRONG.rawPublicKeyBase64,
