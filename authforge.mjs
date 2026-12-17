@@ -112,7 +112,8 @@ export function isTransientError(errorOrCode) {
  * A failure with a machine-readable `code`: the server's error code
  * (`revoked`, `hwid_mismatch`, ...) or an SDK code (`network_error`,
  * `timeout`, `http_error_502`, `unexpected_response`, ...). `message` equals
- * `code` for server errors.
+ * `code` for server errors, except that a `rate_limited` answer that names
+ * its limit or its wait carries that after the code (`rate_limited: ...`).
  */
 export class AuthForgeError extends Error {
   constructor(code, message = code, options = undefined) {
@@ -136,6 +137,44 @@ function sleepSeconds(seconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, seconds * 1000);
   });
+}
+
+/**
+ * The message for a `rate_limited` answer: the code, then which limit was
+ * reached and how long until the minute ends, as far as the server said so.
+ * These fields are not signed, so they only make this text. `limit` picks
+ * one of the fixed sentences below and is never copied; each number counts
+ * only as a whole number in its range. Nothing waits on `retryAfter`, and
+ * the retries do not change. An older server, or fields that do not
+ * validate, leave the bare `rate_limited`.
+ */
+function rateLimitMessage(response) {
+  const perMinute = response?.limitPerMinute;
+  const retryAfter = response?.retryAfter;
+  const parts = [];
+  if (Number.isInteger(perMinute) && perMinute >= 1 && perMinute <= 100000) {
+    switch (response.limit) {
+      case "license":
+        parts.push(`this license was checked more than ${perMinute} times in the last minute`);
+        break;
+      case "seat":
+      case "device":
+        parts.push(`this device checked this license more than ${perMinute} times in the last minute`);
+        break;
+      case "shared_license":
+        parts.push(`this license was checked more than ${perMinute} times in the last minute across all its devices`);
+        break;
+      case "ip":
+        parts.push(`this IP address sent more than ${perMinute} requests in the last minute`);
+        break;
+      default:
+        break;
+    }
+  }
+  if (Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60) {
+    parts.push(retryAfter === 1 ? "retry in 1 second" : `retry in ${retryAfter} seconds`);
+  }
+  return parts.length > 0 ? `rate_limited: ${parts.join("; ")}` : "rate_limited";
 }
 
 /**
@@ -1093,7 +1132,7 @@ export class AuthForgeClient {
       throw this._toAuthForgeError(error);
     }
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new AuthForgeError(this._extractServerError(responseObject));
+      throw new AuthForgeError(this._extractServerError(responseObject), this._serverErrorMessage(responseObject));
     }
     const file = responseObject.file;
     if (typeof file !== "string" || file.length === 0) {
@@ -1249,7 +1288,7 @@ export class AuthForgeClient {
       };
       const responseObject = await this._postJson("/auth/selfban", body);
       if (!this._isSuccessStatus(responseObject?.status)) {
-        throw new Error(this._extractServerError(responseObject));
+        throw new Error(this._serverErrorMessage(responseObject));
       }
       return responseObject;
     }
@@ -1271,7 +1310,7 @@ export class AuthForgeClient {
     };
     const responseObject = await this._postJson("/auth/selfban", body);
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new Error(this._extractServerError(responseObject));
+      throw new Error(this._serverErrorMessage(responseObject));
     }
     return responseObject;
   }
@@ -1680,8 +1719,12 @@ export class AuthForgeClient {
       };
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      // A binding mismatch explains itself in the message; `code` stays bare.
-      const code = err instanceof AuthForgeError && err.code === "signature_mismatch" ? err.code : err.message;
+      // A binding mismatch and a rate limit explain themselves in the
+      // message; `code` stays bare.
+      const code =
+        err instanceof AuthForgeError && (err.code === "signature_mismatch" || err.code === "rate_limited")
+          ? err.code
+          : err.message;
       return { valid: false, code, error: err };
     }
   }
@@ -1696,7 +1739,7 @@ export class AuthForgeClient {
    */
   _parseValidateSuccess(responseObject, expectedNonce, binding = null) {
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new AuthForgeError(this._extractServerError(responseObject));
+      throw new AuthForgeError(this._extractServerError(responseObject), this._serverErrorMessage(responseObject));
     }
 
     const rawPayloadB64 = this._requireStr(responseObject, "payload");
@@ -2232,6 +2275,16 @@ export class AuthForgeClient {
       return status;
     }
     return "unknown_error";
+  }
+
+  /**
+   * The message of a failed answer: its code, and for `rate_limited` the
+   * code followed by the server's explanation (see `rateLimitMessage()`).
+   * The code is always what `_extractServerError()` returns.
+   */
+  _serverErrorMessage(obj) {
+    const code = this._extractServerError(obj);
+    return code === "rate_limited" ? rateLimitMessage(obj) : code;
   }
 
   _extractOptionalMap(value) {

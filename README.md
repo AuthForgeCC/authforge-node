@@ -353,13 +353,15 @@ Request retries are automatic inside the internal HTTP layer:
 - no HTTP response at all (connection refused or reset, closed before the response was complete, timeout): retry once after 2s. Any HTTP response is final, except a rate limit
 - every attempt carries a fresh nonce, so a retry whose first response was lost is not refused as a replay, and each answer is checked against the nonce that produced it
 
+When the server says which limit was reached, a `rate_limited` failure's message says it after the code, for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. The code is unchanged: `error.code`, `getLastFailure().code` and the `code` of a `validateLicense()` result are still exactly `rate_limited`, and the failure is still transient. The server's answer is not signed, so the text is for display only: the SDK builds it from its own sentences and two numbers from the answer, copies no text from the server, never waits on it, and retries exactly as listed above. An older server gives the bare `rate_limited`.
+
 Every request carries an `X-AuthForge-SDK: authforge-node/<version>` header that identifies the SDK build.
 
 ### Background check failures
 
 Background check failures reach `onFailure("heartbeat_failed", error)`, where `error` is an `AuthForgeError`:
 
-- `error.code`: the server's error code from the response body, whatever the HTTP status (`revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `rate_limited`, `no_credits`, `system_error`, `malformed_request`, ...; codes this SDK version doesn't know are passed through unchanged), or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `unexpected_response`, `signature_mismatch`, `nonce_mismatch`. `error.message` is the code for server errors, `url_error: ...` for network failures.
+- `error.code`: the server's error code from the response body, whatever the HTTP status (`revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `rate_limited`, `no_credits`, `system_error`, `malformed_request`, ...; codes this SDK version doesn't know are passed through unchanged), or an SDK code: `network_error`, `timeout`, `http_error_<status>` (non-JSON error body), `unexpected_response`, `signature_mismatch`, `nonce_mismatch`. `error.message` is the code for server errors (for `rate_limited`, followed by the server's explanation when it gives one), `url_error: ...` for network failures.
 - `error.transient` / `error.fatal`: the classification. `isTransientError(errorOrCode)` is the same check as a function; `definitiveErrorCodes` is the allowlist and `transientErrorCodes` lists the named transient codes for reference.
 
 A failed check-in only counts as an AuthForge verdict when its body is `{"status": "failed", "error": "<code>"}`. Any other failure body (for example `{"error": "revoked"}` with no status, or `{"status": "failed"}` with no error, typically from a proxy or captive portal) is reported as `unexpected_response`, with the raw `status`/`error` in `error.message`.

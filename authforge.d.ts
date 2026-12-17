@@ -118,7 +118,11 @@ export type ValidateLicenseSuccess = {
 
 export type ValidateLicenseFailure = {
   valid: false;
-  /** Machine-readable code (e.g. invalid_key, signature_mismatch, url_error: …). */
+  /**
+   * Machine-readable code (e.g. invalid_key, signature_mismatch, url_error: …).
+   * Exactly `rate_limited` for a rate limit; the server's explanation, when
+   * it gives one, is in `error.message`.
+   */
   code: string;
   error: Error;
 };
@@ -134,6 +138,12 @@ export type ValidateLicenseResult = ValidateLicenseSuccess | ValidateLicenseFail
  * check-in whose body is not `{"status":"failed","error":"<code>"}`) or
  * `signature_mismatch` (a bad signature, or a signed login, check-in or
  * renewal response whose `hwid` / `licenseKey` are not this client's).
+ *
+ * `message` is the code for server errors. For `rate_limited` it also says
+ * which limit was reached and when the minute ends, when the server says so:
+ * `rate_limited: this license was checked more than 20 times in the last
+ * minute; retry in 37 seconds`. `code` stays `rate_limited`. That text comes
+ * from an answer that is not signed: show it, do not parse it or wait on it.
  */
 export declare class AuthForgeError extends Error {
   constructor(code: string, message?: string, options?: { cause?: unknown });

@@ -6,6 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 
 import {
   AuthForgeClient,
@@ -3153,6 +3154,379 @@ test("a retried request carries the X-AuthForge-SDK header too", async () => {
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// The server's explanation of a rate limit: `limit`, `limitPerMinute` and
+// `retryAfter` next to `rate_limited`. They only make the message; the code,
+// the classification and the retries stay as they are
+// ---------------------------------------------------------------------------
+
+const rateLimited = (fields = {}) => [429, { status: "failed", error: "rate_limited", ...fields }];
+
+const LIMIT_ONLY = "rate_limited: this license was checked more than 20 times in the last minute";
+const RETRY_ONLY = "rate_limited: retry in 37 seconds";
+// The longest wait the server can name: nothing may wait on it.
+const WAIT_60 = { limit: "license", limitPerMinute: 20, retryAfter: 60 };
+const WAIT_60_MESSAGE = `${LIMIT_ONLY}; retry in 60 seconds`;
+
+/**
+ * A login against a server that answers every attempt with `reply`. Checks
+ * what no answer may change (reported once, as `login_failed`, with an
+ * `AuthForgeError`) and returns the rest.
+ */
+async function failedLogin(reply) {
+  return withServer(
+    () => reply,
+    async (apiBaseUrl, requests) => {
+      const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+      client.logout();
+      assert.equal(await client.login("license-key"), false);
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0].reason, "login_failed");
+      assert.ok(failures[0].error instanceof AuthForgeError);
+      assert.equal(client.isAuthenticated(), false);
+      return { error: failures[0].error, last: client.getLastFailure(), requests: requests(), sleeps };
+    },
+  );
+}
+
+for (const [fields, message] of [
+  // Each limit name, with both parts.
+  [
+    { limit: "license", limitPerMinute: 20, retryAfter: 37 },
+    "rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds",
+  ],
+  [
+    { limit: "seat", limitPerMinute: 20, retryAfter: 1 },
+    "rate_limited: this device checked this license more than 20 times in the last minute; retry in 1 second",
+  ],
+  [
+    { limit: "device", limitPerMinute: 6, retryAfter: 60 },
+    "rate_limited: this device checked this license more than 6 times in the last minute; retry in 60 seconds",
+  ],
+  [
+    { limit: "shared_license", limitPerMinute: 300, retryAfter: 12 },
+    "rate_limited: this license was checked more than 300 times in the last minute across all its devices; retry in 12 seconds",
+  ],
+  [
+    { limit: "ip", limitPerMinute: 30, retryAfter: 5 },
+    "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds",
+  ],
+  // The ends of both ranges.
+  [
+    { limit: "license", limitPerMinute: 1, retryAfter: 2 },
+    "rate_limited: this license was checked more than 1 times in the last minute; retry in 2 seconds",
+  ],
+  [
+    { limit: "ip", limitPerMinute: 100000, retryAfter: 60 },
+    "rate_limited: this IP address sent more than 100000 requests in the last minute; retry in 60 seconds",
+  ],
+  // No usable retryAfter: the limit part only.
+  [{ limit: "license", limitPerMinute: 20 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: 61 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: 0 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: 3600 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: -37 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: 37.5 }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: "37" }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: true }, LIMIT_ONLY],
+  [{ limit: "license", limitPerMinute: 20, retryAfter: null }, LIMIT_ONLY],
+  // The limit part needs a known name and a usable number: the retry part only.
+  [{ limit: "galaxy", limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "License", limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: " license", limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: ["license"], limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: null, limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limitPerMinute: 20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: "20", retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: 20.5, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: 0, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: -20, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: 100001, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: true, retryAfter: 37 }, RETRY_ONLY],
+  [{ limit: "license", limitPerMinute: null, retryAfter: 37 }, RETRY_ONLY],
+  // Neither part: the bare code, as from a server that does not explain.
+  [{}, "rate_limited"],
+  [{ limit: "license" }, "rate_limited"],
+  [{ limit: "galaxy", limitPerMinute: "20", retryAfter: "37" }, "rate_limited"],
+  [{ limit: "license", limitPerMinute: 20.5, retryAfter: 61 }, "rate_limited"],
+]) {
+  test(`login answered rate_limited with ${JSON.stringify(fields)} fails with "${message}"`, async () => {
+    const { error, last, requests, sleeps } = await failedLogin(rateLimited(fields));
+    assert.equal(error.message, message);
+    assertTransient(error, "rate_limited");
+    assert.deepEqual([last.reason, last.code], ["login_failed", "rate_limited"]);
+    assert.equal(last.error, error);
+    assert.equal(requests, 3, "three attempts");
+    assert.deepEqual(sleeps, [2, 5], "the waits are the SDK's own, whatever retryAfter says");
+  });
+}
+
+test("an unknown limit name is never copied into the failure", async () => {
+  for (const limit of ["<script>alert(1)</script>", "galaxy", "license; retry in 9 seconds", "x".repeat(5000)]) {
+    const fields = { limit, limitPerMinute: 20, retryAfter: 37 };
+    const { error, last } = await failedLogin(rateLimited(fields));
+    assert.equal(error.message, RETRY_ONLY);
+    assert.equal(last.code, "rate_limited");
+    assert.equal(inspect(error, { depth: 5 }).includes(limit), false, limit);
+    assert.equal(inspect(last, { depth: 5 }).includes(limit), false, limit);
+
+    await withServer(
+      () => rateLimited(fields),
+      async (apiBaseUrl) => {
+        const { client } = await onlineClient(apiBaseUrl);
+        const result = await client.validateLicense("license-key");
+        assert.equal(result.code, "rate_limited");
+        assert.equal(inspect(result, { depth: 5 }).includes(limit), false, limit);
+      },
+    );
+  }
+});
+
+for (const code of ["no_credits", "invalid_key", "some_future_code"]) {
+  test(`${code} with the rate limit fields next to it is reported as before`, async () => {
+    const reply = [429, { status: "failed", error: code, limit: "license", limitPerMinute: 20, retryAfter: 37 }];
+    const { error, last, requests, sleeps } = await failedLogin(reply);
+    assert.equal(error.code, code);
+    assert.equal(error.message, code);
+    assert.equal(last.code, code);
+    assert.equal(requests, 1);
+    assert.deepEqual(sleeps, []);
+  });
+}
+
+for (const [label, body] of [
+  ["as the gateway sends it", { message: "Too Many Requests" }],
+  ["even with the rate limit fields", { message: "Too Many Requests", limit: "license", limitPerMinute: 20, retryAfter: 37 }],
+]) {
+  test(`a 429 without an error code (${label}) is retried as a rate limit and reported as before`, async () => {
+    const { error, last, requests, sleeps } = await failedLogin([429, body]);
+    assertTransient(error, "unknown_error");
+    assert.equal(error.message, "unknown_error");
+    assert.equal(last.code, "unknown_error");
+    assert.equal(requests, 3);
+    assert.deepEqual(sleeps, [2, 5]);
+
+    await withServer(
+      () => [429, body],
+      async (apiBaseUrl, checkInRequests) => {
+        const { client, failures, sleeps: checkInSleeps } = await onlineClient(apiBaseUrl);
+        await tickWithTimer(client, () => {
+          const failure = onlyFailure(failures);
+          assertTransient(failure.error, "unexpected_response");
+          assert.equal(failure.error.message, "unexpected_response: status=null error=null");
+          assert.equal(checkInRequests(), 3);
+          assert.deepEqual(checkInSleeps, [2, 5]);
+          assertKept(client);
+        });
+      },
+    );
+  });
+}
+
+test("the message comes from the answer to the last attempt, and nothing waits on retryAfter", async () => {
+  for (const [answers, message] of [
+    [[rateLimited(WAIT_60), rateLimited(WAIT_60), rateLimited({ limit: "ip", limitPerMinute: 30, retryAfter: 5 })],
+      "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds"],
+    [[rateLimited(WAIT_60), rateLimited(WAIT_60), rateLimited()], "rate_limited"],
+    [[rateLimited(), rateLimited(), rateLimited(WAIT_60)], WAIT_60_MESSAGE],
+  ]) {
+    let attempt = 0;
+    await withServer(
+      () => answers[attempt++],
+      async (apiBaseUrl, requests) => {
+        const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+        client.logout();
+        assert.equal(await client.login("license-key"), false);
+        assert.equal(failures[0].error.message, message);
+        assert.equal(failures[0].error.code, "rate_limited");
+        assert.equal(requests(), 3);
+        assert.deepEqual(sleeps, [2, 5]);
+      },
+    );
+  }
+
+  // With the real waits: a rate limit that says 60 seconds and is gone at the
+  // second attempt costs the usual 2 seconds, not 60.
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => (request.body.nonce === "first" ? rateLimited(WAIT_60) : signer.answer(request)),
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+      delete client._sleep;
+      const nonces = ["first"];
+      const generateNonce = client._generateNonce.bind(client);
+      client._generateNonce = () => nonces.shift() ?? generateNonce();
+      const started = Date.now();
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 1900 && elapsed < 10000, `waited ${elapsed} ms`);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(failures, []);
+    },
+  );
+});
+
+test("validateLicense() answered with an explained rate_limited returns code rate_limited and the message on the error", async () => {
+  for (const [fields, message] of [
+    [WAIT_60, WAIT_60_MESSAGE],
+    [{}, "rate_limited"],
+  ]) {
+    await withServer(
+      () => rateLimited(fields),
+      async (apiBaseUrl, requests) => {
+        const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+        const result = await client.validateLicense("license-key");
+        assert.equal(result.valid, false);
+        assert.equal(result.code, "rate_limited");
+        assert.ok(result.error instanceof AuthForgeError);
+        assertTransient(result.error, "rate_limited");
+        assert.equal(result.error.message, message);
+        assert.equal(isTransientError(result.code), true);
+        assert.equal(requests(), 3);
+        assert.deepEqual(sleeps, [2, 5]);
+        assert.deepEqual(failures, [], "validateLicense never calls onFailure");
+        assert.equal(client.getLastFailure(), null);
+      },
+    );
+  }
+});
+
+test("a check-in answered with an explained rate_limited is transient, keeps the session and reports the message", async () => {
+  await withServer(
+    () => rateLimited(WAIT_60),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+      await tickWithTimer(client, () => {
+        const failure = onlyFailure(failures);
+        assertTransient(failure.error, "rate_limited");
+        assert.equal(failure.error.message, WAIT_60_MESSAGE);
+        assert.equal(failure.authenticated, true);
+        assert.equal(client.getLastFailure().code, "rate_limited");
+        assert.equal(requests(), 3);
+        assert.deepEqual(sleeps, [2, 5]);
+        assertKept(client);
+      });
+    },
+  );
+});
+
+test("without onFailure, the stderr line for an explained rate_limited still names only the code", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const exit = t.mock.method(process, "exit", () => {});
+  await withServer(
+    () => rateLimited(WAIT_60),
+    async (apiBaseUrl) => {
+      const { client } = await onlineClient(apiBaseUrl, { onFailure: null });
+      await tickWithTimer(client, () => {
+        assert.equal(exit.mock.callCount(), 0);
+        assert.deepEqual(
+          warn.mock.calls.map((call) => call.arguments),
+          [["AuthForge: background check failed (rate_limited); retrying next interval"]],
+        );
+        const last = client.getLastFailure();
+        assert.deepEqual([last.reason, last.code, last.error.message], ["heartbeat_failed", "rate_limited", WAIT_60_MESSAGE]);
+        assertKept(client);
+      });
+    },
+  );
+});
+
+test("a renewal answered with an explained rate_limited is transient and reports the message; once the lifetime is over it is the cause of session_expired", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/validate") return signer.answer(request);
+      if (request.path === "/auth/heartbeat") return [401, { status: "failed", error: "session_expired" }];
+      return rateLimited(WAIT_60);
+    },
+    async (apiBaseUrl, requests) => {
+      const seen = [];
+      const { client, advance } = clockClient(apiBaseUrl, signer.publicKey, {
+        onlineHeartbeat: true,
+        onFailure: (reason, error) =>
+          seen.push([reason, error.code, error.message, error.transient, error.cause?.code, error.cause?.message]),
+      });
+      const sleeps = [];
+      client._sleep = async (seconds) => {
+        sleeps.push(seconds);
+      };
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/renew", "/auth/renew", "/auth/renew"]);
+      assert.deepEqual(sleeps, [2, 5]);
+      assert.deepEqual(seen, [["heartbeat_failed", "rate_limited", WAIT_60_MESSAGE, true, undefined, undefined]]);
+      assert.equal(client.getLastFailure().code, "rate_limited");
+      assert.equal(client.isAuthenticated(), true);
+
+      advance(3600);
+      await client._heartbeatTick();
+      assert.deepEqual(seen.at(-1), [
+        "heartbeat_failed",
+        "session_expired",
+        "session_expired",
+        false,
+        "rate_limited",
+        WAIT_60_MESSAGE,
+      ]);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+test("activateOffline() answered with an explained rate_limited rejects with code rate_limited and the message", async () => {
+  const vectors = await readSelfServeVectors();
+  await withRecordingServer(
+    () => rateLimited(WAIT_60),
+    async (apiBaseUrl, requests) => {
+      const { client, failures, sleeps } = selfServeClient(vectors, apiBaseUrl);
+      await assert.rejects(client.activateOffline(vectors.config.licenseKey), (error) => {
+        assert.ok(error instanceof AuthForgeError);
+        assertTransient(error, "rate_limited");
+        assert.equal(error.message, WAIT_60_MESSAGE);
+        return true;
+      });
+      assert.equal(requests.length, 3);
+      assert.deepEqual(sleeps, [2, 5]);
+      assert.deepEqual(failures, [], "activateOffline never calls onFailure");
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+for (const [label, prepare] of [
+  ["session-token", () => {}],
+  ["license-key", (client) => {
+    client._sessionToken = null;
+  }],
+]) {
+  test(`selfBan (${label}) answered rate_limited rejects with a plain Error as before, with the explanation when the server gives one`, async () => {
+    for (const [fields, message] of [
+      [WAIT_60, WAIT_60_MESSAGE],
+      [{}, "rate_limited"],
+    ]) {
+      await withServer(
+        () => rateLimited(fields),
+        async (apiBaseUrl, requests) => {
+          const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+          prepare(client);
+          await assert.rejects(client.selfBan(), (error) => {
+            assert.equal(error.constructor, Error);
+            assert.equal(error.message, message);
+            // The code the SDK reads from such a message is still the bare one.
+            assertTransient(client._toAuthForgeError(error), "rate_limited");
+            return true;
+          });
+          assert.equal(requests(), 3);
+          assert.deepEqual(sleeps, [2, 5]);
+          assert.equal(failures.length, 0);
+        },
+      );
+    }
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Shared session scenarios (session_scenario_vectors.json): the steps every
