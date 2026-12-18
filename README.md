@@ -66,6 +66,9 @@ if (await client.login(licenseKey)) {
 } else {
   const failure = client.getLastFailure(); // { reason, code, error }
   console.error(`License check failed: ${failure?.code}`); // invalid_key, expired, network_error, ...
+  // The message, when it says more than the code: which rate limit was hit, why the request failed.
+  const detail = failure?.error?.message;
+  if (detail && detail !== failure.code) console.error(detail);
   process.exit(1);
 }
 ```
