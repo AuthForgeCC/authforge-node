@@ -22,6 +22,7 @@ const MAX_SESSION_TTL_SECONDS = 604800;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "::1", "localhost"]);
 const KNOWN_SERVER_ERRORS = new Set([
   "invalid_app",
+  "app_secret_required",
   "invalid_key",
   "expired",
   "revoked",
@@ -58,6 +59,7 @@ const DEFINITIVE_ERROR_CODES = new Set([
   "malformed_request",
   "app_disabled",
   "invalid_app",
+  "app_secret_required",
   "signature_mismatch",
   "offline_activation_disabled",
   "offline_activation_requires_perpetual",
@@ -112,8 +114,10 @@ export function isTransientError(errorOrCode) {
  * A failure with a machine-readable `code`: the server's error code
  * (`revoked`, `hwid_mismatch`, ...) or an SDK code (`network_error`,
  * `timeout`, `http_error_502`, `unexpected_response`, ...). `message` equals
- * `code` for server errors, except that a `rate_limited` answer that names
- * its limit or its wait carries that after the code (`rate_limited: ...`).
+ * `code` for server errors, with two exceptions: a `rate_limited` answer
+ * that names its limit or its wait carries that after the code
+ * (`rate_limited: ...`), and `app_secret_required` carries what to change
+ * after the code (`app_secret_required: ...`).
  */
 export class AuthForgeError extends Error {
   constructor(code, message = code, options = undefined) {
@@ -132,6 +136,15 @@ export class AuthForgeError extends Error {
     return !this.transient;
   }
 }
+
+/**
+ * The message for `app_secret_required`: the app requires its app secret
+ * and this client sent none. Final until the client is given the secret or
+ * the app's setting is changed, so the message names both.
+ */
+const APP_SECRET_REQUIRED_MESSAGE =
+  "app_secret_required: this app requires its app secret and the request sent none. Give the client the app " +
+  "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
 
 function sleepSeconds(seconds) {
   return new Promise((resolve) => {
@@ -793,8 +806,10 @@ export class AuthForgeClient {
     if (!appId || typeof appId !== "string") {
       throw new Error("appId must be a non-empty string");
     }
-    // Empty/omitted is valid for offline-only clients (loginFromFile).
-    // Online APIs (login, validateLicense, selfBan) still require a secret.
+    // Optional. Empty/omitted: the client sends no app secret. That is right
+    // for an app that does not require it (the app's setting in the
+    // dashboard) and for offline-only clients (loginFromFile). An app that
+    // requires it answers such a request `app_secret_required`.
     if (appSecret == null || appSecret === undefined) {
       appSecret = "";
     } else if (typeof appSecret !== "string") {
@@ -1110,7 +1125,6 @@ export class AuthForgeClient {
     if (!licenseKey || typeof licenseKey !== "string") {
       throw new Error("licenseKey must be a non-empty string");
     }
-    this._requireAppSecret();
     const filePath = options?.path ?? null;
     if (filePath !== null && (typeof filePath !== "string" || filePath.length === 0)) {
       throw new Error("path must be a non-empty string when set");
@@ -1118,7 +1132,7 @@ export class AuthForgeClient {
 
     const body = {
       appId: this.appId,
-      appSecret: this.appSecret,
+      ...this._appSecretField(),
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
@@ -1224,19 +1238,18 @@ export class AuthForgeClient {
     }
   }
 
-  _requireAppSecret() {
-    if (!this.appSecret) {
-      throw new Error(
-        "appSecret is required for online APIs; omit it only when using loginFromFile",
-      );
-    }
+  /**
+   * The `appSecret` field of a request body: present when the client has a
+   * secret, left out entirely when it has none (never sent empty).
+   */
+  _appSecretField() {
+    return this.appSecret ? { appSecret: this.appSecret } : {};
   }
 
   async login(licenseKey) {
     if (!licenseKey || typeof licenseKey !== "string") {
       throw new Error("licenseKey must be a non-empty string");
     }
-    this._requireAppSecret();
     this._sessionGeneration += 1;
     try {
       await this._validateAndStore(licenseKey);
@@ -1297,10 +1310,9 @@ export class AuthForgeClient {
     if (!licenseKey) {
       throw new Error("missing_license_key");
     }
-    this._requireAppSecret();
     const body = {
       appId: this.appId,
-      appSecret: this.appSecret,
+      ...this._appSecretField(),
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
@@ -1525,7 +1537,7 @@ export class AuthForgeClient {
     const licenseKey = this._licenseKey;
     const body = {
       appId: this.appId,
-      appSecret: this.appSecret,
+      ...this._appSecretField(),
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
@@ -1659,7 +1671,7 @@ export class AuthForgeClient {
   async _validateAndStore(licenseKey) {
     const body = {
       appId: this.appId,
-      appSecret: this.appSecret,
+      ...this._appSecretField(),
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
@@ -1684,11 +1696,10 @@ export class AuthForgeClient {
     if (!licenseKey || typeof licenseKey !== "string") {
       throw new Error("licenseKey must be a non-empty string");
     }
-    this._requireAppSecret();
     try {
       const body = {
         appId: this.appId,
-        appSecret: this.appSecret,
+        ...this._appSecretField(),
         licenseKey,
         hwid: this._hwid,
         nonce: this._generateNonce(),
@@ -1719,10 +1730,11 @@ export class AuthForgeClient {
       };
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      // A binding mismatch and a rate limit explain themselves in the
-      // message; `code` stays bare.
+      // A binding mismatch, a rate limit and a missing app secret explain
+      // themselves in the message; `code` stays bare.
       const code =
-        err instanceof AuthForgeError && (err.code === "signature_mismatch" || err.code === "rate_limited")
+        err instanceof AuthForgeError &&
+        (err.code === "signature_mismatch" || err.code === "rate_limited" || err.code === "app_secret_required")
           ? err.code
           : err.message;
       return { valid: false, code, error: err };
@@ -2278,13 +2290,15 @@ export class AuthForgeClient {
   }
 
   /**
-   * The message of a failed answer: its code, and for `rate_limited` the
-   * code followed by the server's explanation (see `rateLimitMessage()`).
-   * The code is always what `_extractServerError()` returns.
+   * The message of a failed answer: its code, for `rate_limited` the code
+   * followed by the server's explanation (see `rateLimitMessage()`), and for
+   * `app_secret_required` the code followed by what to change. The code is
+   * always what `_extractServerError()` returns.
    */
   _serverErrorMessage(obj) {
     const code = this._extractServerError(obj);
-    return code === "rate_limited" ? rateLimitMessage(obj) : code;
+    if (code === "rate_limited") return rateLimitMessage(obj);
+    return code === "app_secret_required" ? APP_SECRET_REQUIRED_MESSAGE : code;
   }
 
   _extractOptionalMap(value) {

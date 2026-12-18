@@ -1014,6 +1014,7 @@ test("a heartbeat verdict that lands after a new login() does not touch the new 
 test("isTransientError: only the definitive allowlist is fatal", () => {
   assert.deepEqual([...definitiveErrorCodes].sort(), [
     "app_disabled",
+    "app_secret_required",
     "blocked",
     "expired",
     "hwid_mismatch",
@@ -1976,7 +1977,7 @@ test("loginFromFile reads a file from disk and client.verifyLicenseFile is side-
   }
 });
 
-test("offline-only client may omit appSecret; login still requires it", async () => {
+test("a client without appSecret logs in from a file; an online login then sends no secret", async () => {
   const vectors = await readOfflineVectors();
   const c = lifetimeCase(vectors);
   const client = new AuthForgeClient({
@@ -1988,9 +1989,16 @@ test("offline-only client may omit appSecret; login still requires it", async ()
   assert.equal(client.appSecret, "");
   assert.equal(client.loginFromFile(c.file), true);
   client.logout();
-  await assert.rejects(client.login("XXXX-XXXX-XXXX-XXXX"), {
-    message: "appSecret is required for online APIs; omit it only when using loginFromFile",
-  });
+  const posts = [];
+  client._postJson = async (p, body) => {
+    posts.push([p, { ...body }]);
+    return { status: "failed", error: "invalid_key" };
+  };
+  assert.equal(await client.login("XXXX-XXXX-XXXX-XXXX"), false);
+  assert.equal(client.getLastFailure().code, "invalid_key");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/auth/validate");
+  assert.deepEqual(Object.keys(posts[0][1]).sort(), ["appId", "hwid", "licenseKey", "nonce"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -2342,7 +2350,7 @@ test("self-serve activation replaces an online session (no heartbeat left runnin
   );
 });
 
-test("self-serve activation requires the app secret and fails before any request", async () => {
+test("self-serve activation without an app secret sends the request without the field", async () => {
   const vectors = await readSelfServeVectors();
   const good = vectors.cases.find((c) => c.name === "activated_new_machine");
   const dir = await mkdtemp(path.join(os.tmpdir(), "authforge-activate-"));
@@ -2353,13 +2361,47 @@ test("self-serve activation requires the app secret and fails before any request
       async (apiBaseUrl, requests) => {
         for (const appSecret of [undefined, null, ""]) {
           const { client, failures } = selfServeClient(vectors, apiBaseUrl, { appSecret });
-          await assert.rejects(client.activateOffline(vectors.config.licenseKey, { path: target }), {
-            message: "appSecret is required for online APIs; omit it only when using loginFromFile",
-          });
-          assert.equal(client.isAuthenticated(), false);
+          assert.equal(await client.activateOffline(vectors.config.licenseKey, { path: target }), true);
+          assert.equal(client.isAuthenticated(), true);
+          assert.equal(client.getSessionKind(), "offline");
           assert.deepEqual(failures, []);
+          client.logout();
         }
-        assert.equal(requests.length, 0);
+        assert.equal(requests.length, 3);
+        for (const request of requests) {
+          assert.equal(request.path, vectors.request.path);
+          assert.deepEqual(Object.keys(request.body).sort(), ["appId", "hwid", "licenseKey", "nonce"]);
+          assert.equal(request.body.licenseKey, vectors.config.licenseKey);
+          assert.equal(request.body.hwid, vectors.config.hwid);
+        }
+        assert.deepEqual(await listDir(dir), ["license.authforge"]);
+      },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("self-serve activation answered app_secret_required rejects with the code and what to change", async () => {
+  const vectors = await readSelfServeVectors();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "authforge-activate-"));
+  const target = path.join(dir, "license.authforge");
+  try {
+    await withRecordingServer(
+      () => [401, { status: "failed", error: "app_secret_required" }],
+      async (apiBaseUrl, requests) => {
+        const { client, failures, sleeps } = selfServeClient(vectors, apiBaseUrl, { appSecret: undefined });
+        await assert.rejects(client.activateOffline(vectors.config.licenseKey, { path: target }), (error) => {
+          assert.ok(error instanceof AuthForgeError);
+          assert.equal(error.code, "app_secret_required");
+          assert.equal(error.message, APP_SECRET_REQUIRED_MESSAGE);
+          assert.equal(error.fatal, true);
+          return true;
+        });
+        assert.equal(requests.length, 1, "a definitive answer is not retried");
+        assert.deepEqual(sleeps, []);
+        assert.deepEqual(failures, []);
+        assert.equal(client.isAuthenticated(), false);
         assert.deepEqual(await listDir(dir), []);
       },
     );
@@ -2382,12 +2424,13 @@ test("self-serve activation validates its arguments before any request", async (
     message: "path must be a non-empty string when set",
   });
 
-  // Fail-fast order (same in every SDK): empty license key, then missing app secret.
+  // A client without an app secret is checked the same way: there is no
+  // longer a refusal for the missing secret in between.
   const { client: noSecret } = selfServeClient(vectors, "http://127.0.0.1:9", { appSecret: "" });
   noSecret._postJson = client._postJson;
   await assert.rejects(noSecret.activateOffline(""), { message: "licenseKey must be a non-empty string" });
   await assert.rejects(noSecret.activateOffline("KEY", { path: "" }), {
-    message: "appSecret is required for online APIs; omit it only when using loginFromFile",
+    message: "path must be a non-empty string when set",
   });
 });
 
@@ -3529,6 +3572,176 @@ for (const [label, prepare] of [
 }
 
 // ---------------------------------------------------------------------------
+// The app secret is optional: a client without one sends no `appSecret`
+// field, one with a secret sends it as before, and `app_secret_required` is
+// a definitive answer whose message says what to change
+// ---------------------------------------------------------------------------
+
+const APP_SECRET_REQUIRED_MESSAGE =
+  "app_secret_required: this app requires its app secret and the request sent none. Give the client the app " +
+  "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
+/**
+ * The four calls that can carry the app secret, and a check-in, against a
+ * server that admits everything: login, validateLicense, a check-in answered
+ * session_expired and the renewal after it, selfBan before a session, and
+ * activateOffline (answered invalid_key; only its request matters here).
+ */
+async function runTheFourCalls(overrides) {
+  const signer = sessionSigner();
+  return withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/heartbeat") return [401, { status: "failed", error: "session_expired" }];
+      if (request.path === "/auth/selfban") return [200, { status: "ok" }];
+      if (request.path === "/auth/offline/activate") return [401, { status: "failed", error: "invalid_key" }];
+      return signer.answer(request);
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, {
+        onlineHeartbeat: true,
+        ...overrides,
+      });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.equal((await client.validateLicense(CLOCK_LICENSE_KEY)).valid, true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.equal(client.isAuthenticated(), true);
+      client.logout();
+      await client.selfBan({ licenseKey: CLOCK_LICENSE_KEY });
+      await assert.rejects(client.activateOffline(CLOCK_LICENSE_KEY), { code: "invalid_key" });
+      assert.deepEqual(failures, []);
+      assert.deepEqual(paths(requests), [
+        "/auth/validate",
+        "/auth/validate",
+        "/auth/heartbeat",
+        "/auth/renew",
+        "/auth/selfban",
+        "/auth/offline/activate",
+      ]);
+      return requests.map((r) => r.body);
+    },
+  );
+}
+
+for (const [label, appSecret] of [
+  ["omitted", undefined],
+  ["null", null],
+  ["the empty string", ""],
+]) {
+  test(`a client without an app secret (${label}) sends no appSecret field on any call`, async () => {
+    const [login, validate, heartbeat, renew, selfBan, activate] = await runTheFourCalls({ appSecret });
+    for (const body of [login, validate, heartbeat, renew, selfBan, activate]) {
+      assert.ok(!Object.hasOwn(body, "appSecret"), JSON.stringify(Object.keys(body)));
+    }
+    const keyOnly = ["appId", "hwid", "licenseKey", "nonce"];
+    assert.deepEqual(Object.keys(login).sort(), keyOnly);
+    assert.deepEqual(Object.keys(validate).sort(), keyOnly);
+    assert.deepEqual(Object.keys(renew).sort(), keyOnly);
+    assert.deepEqual(Object.keys(activate).sort(), keyOnly);
+    assert.deepEqual(Object.keys(selfBan).sort(), [
+      "appId",
+      "blacklistHwid",
+      "blacklistIp",
+      "hwid",
+      "licenseKey",
+      "nonce",
+      "revokeLicense",
+    ]);
+    for (const body of [login, validate, renew, selfBan, activate]) {
+      assert.equal(body.appId, "clock-app");
+      assert.equal(body.licenseKey, CLOCK_LICENSE_KEY);
+      assert.equal(body.hwid, "clock-hwid");
+    }
+  });
+}
+
+test("a client with an app secret sends it on login, validateLicense, renewal, selfBan and activateOffline", async () => {
+  const [login, validate, heartbeat, renew, selfBan, activate] = await runTheFourCalls({});
+  for (const body of [login, validate, renew, selfBan, activate]) {
+    assert.equal(body.appSecret, "clock-secret");
+  }
+  assert.ok(!Object.hasOwn(heartbeat, "appSecret"), "a check-in never carried the secret");
+  const withSecret = ["appId", "appSecret", "hwid", "licenseKey", "nonce"];
+  assert.deepEqual(Object.keys(login).sort(), withSecret);
+  assert.deepEqual(Object.keys(validate).sort(), withSecret);
+  assert.deepEqual(Object.keys(renew).sort(), withSecret);
+  assert.deepEqual(Object.keys(activate).sort(), withSecret);
+});
+
+test("app_secret_required is a known, definitive code", () => {
+  assert.ok(knownServerErrors.includes("app_secret_required"));
+  assert.ok(definitiveErrorCodes.includes("app_secret_required"));
+  assert.equal(transientErrorCodes.includes("app_secret_required"), false);
+  assert.equal(isTransientError("app_secret_required"), false);
+  assert.equal(new AuthForgeError("app_secret_required").fatal, true);
+  assert.match(APP_SECRET_REQUIRED_MESSAGE, /^app_secret_required: /);
+  assert.match(APP_SECRET_REQUIRED_MESSAGE, /AuthForge dashboard: the app's Settings, General, App secret requirement$/);
+});
+
+test("app_secret_required: login, validateLicense and selfBan fail once, with the code and what to change", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    () => [401, { status: "failed", error: "app_secret_required" }],
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey, { appSecret: undefined });
+      const reported = [];
+      client.onFailure = (reason, error) => reported.push([reason, error]);
+
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), false);
+      assert.equal(requests.length, 1, "a definitive answer is not retried");
+      assert.equal(reported.length, 1);
+      assert.equal(reported[0][0], "login_failed");
+      assert.ok(reported[0][1] instanceof AuthForgeError);
+      assert.equal(reported[0][1].code, "app_secret_required");
+      assert.equal(reported[0][1].message, APP_SECRET_REQUIRED_MESSAGE);
+      assert.equal(reported[0][1].fatal, true);
+      assert.equal(client.getLastFailure().code, "app_secret_required");
+      assert.equal(client.getLastFailure().error.message, APP_SECRET_REQUIRED_MESSAGE);
+      assert.equal(client.isAuthenticated(), false);
+
+      const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+      assert.equal(result.valid, false);
+      assert.equal(result.code, "app_secret_required", "the code stays bare");
+      assert.equal(result.error.message, APP_SECRET_REQUIRED_MESSAGE);
+      assert.equal(requests.length, 2);
+
+      await assert.rejects(client.selfBan({ licenseKey: CLOCK_LICENSE_KEY }), { message: APP_SECRET_REQUIRED_MESSAGE });
+      assert.equal(requests.length, 3);
+      assert.deepEqual(failures, []);
+    },
+  );
+});
+
+test("default mode: a renewal answered app_secret_required ends the session with that code", async () => {
+  const signer = sessionSigner();
+  let renewals = 0;
+  await withRecordingServer(
+    (request) => {
+      if (request.path === "/auth/renew") {
+        renewals += 1;
+        return [401, { status: "failed", error: "app_secret_required" }];
+      }
+      return signer.answer(request);
+    },
+    async (apiBaseUrl, requests) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { appSecret: undefined });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(3700);
+      assert.equal(client.isAuthenticated(), false);
+      await client._heartbeatTick();
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/renew"]);
+      assert.ok(!Object.hasOwn(requests[1].body, "appSecret"));
+      assert.deepEqual(failures, [["heartbeat_failed", "app_secret_required"]]);
+      assert.equal(client.getLastFailure().error.message, APP_SECRET_REQUIRED_MESSAGE);
+      assert.equal(client.isAuthenticated(), false);
+      advance(60);
+      await client._heartbeatTick();
+      assert.equal(renewals, 1, "nothing is sent after the session ended");
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Shared session scenarios (session_scenario_vectors.json): the steps every
 // SDK runs, implementing the file's `conventions`, against a real server on
 // 127.0.0.1 that closes the connection after each answer
@@ -3636,7 +3849,7 @@ for (const scenario of scenarioVectors.scenarios) {
     let stepFailures = [];
     const client = new AuthForgeClient({
       appId: app.appId,
-      appSecret: app.appSecret,
+      ...(scenario.config.withoutAppSecret === true ? {} : { appSecret: app.appSecret }),
       publicKey: vectors.publicKey,
       apiBaseUrl: server.url,
       heartbeatInterval: scenario.config.heartbeatInterval,
@@ -3711,6 +3924,10 @@ for (const scenario of scenarioVectors.scenarios) {
             assert.equal(loginResult, false, `${where}: login`);
             assert.equal(stepFailures.at(-1), step.expect.login.error, `${where}: login error (callback)`);
             assert.equal(client.getLastFailure()?.code, step.expect.login.error, `${where}: login error (getLastFailure)`);
+            if (Object.hasOwn(step.expect.login, "message")) {
+              const message = client.getLastFailure()?.error?.message ?? "";
+              assert.ok(message.includes(step.expect.login.message), `${where}: login error message: ${message}`);
+            }
           }
         }
         if (Object.hasOwn(step.expect, "authenticated")) {

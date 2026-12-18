@@ -5,9 +5,9 @@
  *
  * The crypto vectors pin bytes; these pin behaviour: login, a background check
  * in the default mode, a check-in whose response has no variables, a response
- * lost after the server processed the request, the clocks, and session
- * renewal (`POST /auth/renew`). Copy the output unmodified into all six SDK
- * repos in the same change.
+ * lost after the server processed the request, the clocks, session renewal
+ * (`POST /auth/renew`), and a client that has no app secret. Copy the output
+ * unmodified into all six SDK repos in the same change.
  *
  * The fake server signs its answers at run time with the Ed25519 key derived
  * from `signingSeed` (32 raw bytes, base64), because every request carries a
@@ -42,6 +42,20 @@ const HEARTBEAT_FIELDS = { appId: "$appId", sessionToken: "$token", hwid: "$hwid
 const validate = { path: "/auth/validate", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
 const renew = { path: "/auth/renew", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
 const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [] };
+
+// The same requests from a client that has no app secret: the field is not
+// in the body at all (not empty, not null).
+const { appSecret: _appSecret, ...KEY_ONLY_FIELDS } = VALIDATE_FIELDS;
+const WITHOUT_SECRET = ["appSecret", "ttlSeconds", "sessionToken"];
+const validateWithoutSecret = { path: "/auth/validate", fields: KEY_ONLY_FIELDS, absent: WITHOUT_SECRET };
+const renewWithoutSecret = { path: "/auth/renew", fields: KEY_ONLY_FIELDS, absent: WITHOUT_SECRET };
+const heartbeatWithoutSecret = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: ["appSecret"] };
+
+// What every SDK says after the code when the server answers
+// app_secret_required: what to change, with the dashboard setting by name.
+const APP_SECRET_REQUIRED_MESSAGE =
+  "app_secret_required: this app requires its app secret and the request sent none. Give the client the app " +
+  "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
 
 const success = (lifetimeSeconds, variables = {}) => ({ kind: "success", lifetimeSeconds, ...variables });
 const error = (status, code) => ({ kind: "error", status, error: code });
@@ -323,14 +337,83 @@ const scenarios = [
       },
     ],
   },
+  {
+    name: "no_app_secret",
+    description:
+      "A client that has no app secret, against an app that does not require one. Login, a check-in and a renewal " +
+      "succeed, and none of the requests has an appSecret field. The seller then sets the app back to requiring " +
+      "the secret: the next renewal is answered app_secret_required, which is definitive, so the session ends " +
+      "with that code and nothing is retried. A login answered app_secret_required fails with that code after one " +
+      "request, and its message says what to change.",
+    config: { onlineHeartbeat: true, heartbeatInterval: 60, autoRenew: true, withoutAppSecret: true },
+    steps: [
+      {
+        name: "login sends no app secret",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600, { appVariables: PRO })],
+        expect: { login: true, requests: [validateWithoutSecret], authenticated: true, appVariables: PRO },
+      },
+      {
+        name: "a check-in",
+        advance: advance(60),
+        action: "tick",
+        responses: [success(3600)],
+        expect: { requests: [heartbeatWithoutSecret], authenticated: true, appVariables: PRO, failures: [] },
+      },
+      {
+        name: "a renewal sends no app secret",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(401, "session_expired"), success(3600, { appVariables: PRO })],
+        expect: {
+          requests: [heartbeatWithoutSecret, renewWithoutSecret],
+          authenticated: true,
+          appVariables: PRO,
+          failures: [],
+        },
+      },
+      {
+        name: "a renewal answered app_secret_required ends the session",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(401, "session_expired"), error(401, "app_secret_required")],
+        expect: {
+          requests: [heartbeatWithoutSecret, renewWithoutSecret],
+          authenticated: false,
+          failures: ["app_secret_required"],
+        },
+      },
+      {
+        name: "nothing is checked after the session ended",
+        advance: advance(60),
+        action: "tick",
+        responses: [],
+        expect: { requests: [], authenticated: false, failures: [] },
+      },
+      {
+        name: "a login answered app_secret_required fails once, with a message that says what to change",
+        advance: advance(10),
+        action: "login",
+        responses: [error(401, "app_secret_required")],
+        expect: {
+          login: { error: "app_secret_required", message: APP_SECRET_REQUIRED_MESSAGE },
+          requests: [validateWithoutSecret],
+          authenticated: false,
+        },
+      },
+    ],
+  },
 ];
 
 const conventions = {
   client:
     "Configure the SDK with app.appId, app.appSecret, publicKey, an API base URL pointing at the fake server " +
     "(plain http on 127.0.0.1), the scenario's config (heartbeatInterval in seconds, onlineHeartbeat, autoRenew), no " +
-    "ttlSeconds, no exit on failure, and a failure callback that records the code of each failure it receives. Each " +
-    "scenario starts with a new client and a new server. Log in with app.licenseKey.",
+    "ttlSeconds, no exit on failure, and a failure callback that records the code of each failure it receives. When " +
+    "the scenario's config has withoutAppSecret: true, give the SDK no app secret instead (left out, null or the " +
+    "empty string, whichever the SDK takes). Each scenario starts with a new client and a new server. Log in with " +
+    "app.licenseKey.",
   clocks:
     "The SDK reads its wall clock and its monotonic clock (seconds) through a test hook. They start at " +
     "clockStart.wall and clockStart.monotonic, and the server's clock at clockStart.wall. Before a step's action, " +
@@ -369,7 +452,9 @@ const conventions = {
       "this request.",
     login:
       "On login steps: true when login succeeded, or {error: code} when it failed with that code (taken from the " +
-      "returned error, the failure callback or the SDK's last-failure accessor, whichever the SDK uses).",
+      "returned error, the failure callback or the SDK's last-failure accessor, whichever the SDK uses). When the " +
+      "object also has message: the text of that failure as the SDK reports it (the error's message) contains " +
+      "this text, unchanged.",
     authenticated: "isAuthenticated() after the action.",
     appVariables:
       "When present: the SDK's app variables after the action. null means none (null, nil, None or an empty map). " +
@@ -387,8 +472,8 @@ const conventions = {
 const output = {
   description:
     "Cross-SDK behavioural scenarios for sessions: login, background checks, check-ins without variables, lost " +
-    "responses, the clocks, renewal and the update window. Generated by generate_session_scenario_vectors.mjs in the Node SDK; copy " +
-    "unmodified into every SDK repo.",
+    "responses, the clocks, renewal, the update window and a client without an app secret. Generated by " +
+    "generate_session_scenario_vectors.mjs in the Node SDK; copy unmodified into every SDK repo.",
   version: 1,
   algorithm: "ed25519",
   signingSeed: SEED.toString("base64"),

@@ -11,10 +11,14 @@ export interface VariableMap {
 export interface AuthForgeClientOptions {
   appId: string;
   /**
-   * Required for online APIs (`login`, `validateLicense`, `selfBan`,
-   * `activateOffline`).
-   * Omit, or pass `""` / `null`, for offline-only clients (`loginFromFile`).
-   * Air-gapped builds should not ship the App Secret.
+   * Optional. Needed only while the app requires its app secret (the app's
+   * Settings, General, "App secret requirement" in the dashboard): such an
+   * app answers a request without it `app_secret_required`. Omit it, or pass
+   * `""` / `null`, for an app that does not require it, and the client sends
+   * no secret on `login`, `validateLicense`, renewal, `selfBan` and
+   * `activateOffline`; the build then contains nothing secret. Also omit it
+   * for offline-only clients (`loginFromFile`). When set, it is sent as
+   * before.
    */
   appSecret?: string | null;
   /**
@@ -139,11 +143,16 @@ export type ValidateLicenseResult = ValidateLicenseSuccess | ValidateLicenseFail
  * `signature_mismatch` (a bad signature, or a signed login, check-in or
  * renewal response whose `hwid` / `licenseKey` are not this client's).
  *
- * `message` is the code for server errors. For `rate_limited` it also says
- * which limit was reached and when the minute ends, when the server says so:
- * `rate_limited: this license was checked more than 20 times in the last
- * minute; retry in 37 seconds`. `code` stays `rate_limited`. That text comes
- * from an answer that is not signed: show it, do not parse it or wait on it.
+ * `message` is the code for server errors, with two exceptions. For
+ * `rate_limited` it also says which limit was reached and when the minute
+ * ends, when the server says so: `rate_limited: this license was checked
+ * more than 20 times in the last minute; retry in 37 seconds`. `code` stays
+ * `rate_limited`. That text comes from an answer that is not signed: show
+ * it, do not parse it or wait on it. For `app_secret_required` (the app
+ * requires its app secret and the client sent none; definitive) it also
+ * says what to change: pass `appSecret`, or stop requiring it in the
+ * dashboard under the app's Settings, General, "App secret requirement".
+ * `code` stays `app_secret_required`.
  */
 export declare class AuthForgeError extends Error {
   constructor(code: string, message?: string, options?: { cause?: unknown });
@@ -420,9 +429,11 @@ export declare class AuthForgeClient {
   loginFromFile(pathOrText: string): boolean;
   /**
    * Self-serve offline activation: one `POST /auth/offline/activate` call
-   * turns the key into a lifetime file bound to this HWID. Needs the app
-   * secret. 2 credits per new machine (charged to the app owner); the same
-   * machine activating again is free and gets the identical file. The file is
+   * turns the key into a lifetime file bound to this HWID. Sends the app
+   * secret when the client has one; an app that requires it refuses a call
+   * without it (`app_secret_required`). 2 credits per new machine (charged
+   * to the app owner); the same machine activating again is free and gets
+   * the identical file. The file is
    * verified locally before it is written to `options.path`; on success the
    * client holds an offline session exactly as after `loginFromFile()`.
    *
@@ -430,8 +441,7 @@ export declare class AuthForgeClient {
    * (`offline_activation_limit_reached`, `hwid_mismatch` (no free seat),
    * `invalid_key`, `offline_file_rejected`, `file_write_failed`,
    * `rate_limited`, `network_error`, ...). Never calls `onFailure` or
-   * `process.exit`, and never writes `path` on failure. A missing app secret
-   * rejects with a plain `Error` before any request.
+   * `process.exit`, and never writes `path` on failure.
    */
   activateOffline(licenseKey: string, options?: ActivateOfflineOptions): Promise<boolean>;
   /** Verify a `.authforge` file with this client's app id / keys / HWID; no state change. */
