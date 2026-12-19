@@ -53,7 +53,6 @@ import { AuthForgeClient } from "@authforgecc/sdk";
 
 const client = new AuthForgeClient({
   appId: "YOUR_APP_ID", // from your AuthForge dashboard
-  appSecret: "YOUR_APP_SECRET", // leave this line out if your app does not require the app secret
   publicKey: "YOUR_PUBLIC_KEY", // from your AuthForge dashboard
 });
 
@@ -72,6 +71,8 @@ if (await client.login(licenseKey)) {
   process.exit(1);
 }
 ```
+
+If your app requires its app secret, add `appSecret: "YOUR_APP_SECRET"`: see [Without the app secret](#without-the-app-secret).
 
 To enable online check-ins:
 
@@ -184,8 +185,8 @@ File format (version 1): PEM-style armor with informational headers, a base64 JS
 
 Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
 
-- **The app requires its app secret** (every app until its owner changes the setting): pass `appSecret`. A request without it is answered `app_secret_required`.
-- **The app does not require it**: leave `appSecret` out. The client then sends no secret on `login()`, `validateLicense()`, a renewal, `selfBan()` and `activateOffline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+- **The app requires its app secret** (an app created while new apps still required it, until its owner changes the setting; or an app whose owner chose to require it): pass `appSecret`. A request without it is answered `app_secret_required`.
+- **The app does not require it** (every new app): leave `appSecret` out. The client then sends no secret on `login()`, `validateLicense()`, a renewal, `selfBan()` and `activateOffline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
 
 ```js
 const client = new AuthForgeClient({
@@ -220,7 +221,6 @@ const LICENSE_PATH = "./license.authforge"; // somewhere the app can write, e.g.
 
 const client = new AuthForgeClient({
   appId: "YOUR_APP_ID",
-  appSecret: "YOUR_APP_SECRET", // leave this line out if your app does not require the app secret
   publicKey: "YOUR_PUBLIC_KEY",
   onFailure: () => {}, // loginFromFile() reports here; activateOffline() throws instead
 });
@@ -257,6 +257,8 @@ if (client.isAuthenticated()) {
   // getSessionKind() === "offline"; getLicenseVariables(), getOfflineLicense() work as after loginFromFile().
 }
 ```
+
+If your app requires its app secret, add `appSecret: "YOUR_APP_SECRET"`: see [Without the app secret](#without-the-app-secret).
 
 `activateOffline(licenseKey, { path })`:
 

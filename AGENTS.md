@@ -59,7 +59,6 @@ const onFailure = (reason, error) => {
 
 const client = new AuthForgeClient({
   appId: "YOUR_APP_ID",
-  appSecret: "YOUR_APP_SECRET",
   publicKey: "YOUR_PUBLIC_KEY",
   onFailure,
 });
@@ -94,6 +93,8 @@ console.log("Running with a valid license.");
 
 client.logout();
 ```
+
+If the app requires its app secret, add `appSecret: "YOUR_APP_SECRET"`. A new app does not require it; ask the user if unsure.
 
 This default configuration activates online once and then runs on the signed session, refreshing it with one check-in near the end of each session lifetime (`autoRenew`). To enable online check-ins, add `onlineHeartbeat: true` (and optionally tune `heartbeatInterval`).
 
@@ -236,7 +237,6 @@ const LICENSE_PATH = "./license.authforge"; // a writable per-user location
 
 const client = new AuthForgeClient({
   appId: "YOUR_APP_ID",
-  appSecret: process.env.AUTHFORGE_APP_SECRET, // leave this line out if the app does not require the app secret
   publicKey: "YOUR_PUBLIC_KEY",
   onFailure: () => {}, // loginFromFile() reports here; activateOffline() throws instead
 });
@@ -260,6 +260,8 @@ if (!(existsSync(LICENSE_PATH) && client.loginFromFile(LICENSE_PATH))) {
 }
 // On success: getSessionKind() === "offline", no background checks; next launch takes the loginFromFile() branch.
 ```
+
+If the app requires its app secret, add `appSecret: process.env.AUTHFORGE_APP_SECRET`. A new app does not require it; ask the user if unsure.
 
 Codes (all fatal): `offline_activation_disabled` (app has not opted in), `offline_activation_requires_perpetual`, `offline_activation_requires_seats` (shared keys cannot self-serve), `offline_activation_limit_reached` (every machine slot used; HWID resets do not free them; tell the user to contact the vendor), `offline_file_rejected` (SDK code: the returned file failed local verification and was not written; the verifier's reason is in `error.message`). The server's `hwid_mismatch` here means no free seat. `file_write_failed` (transient) means the verified file could not be saved; activating again is free. Existing codes keep their meaning and classification.
 
@@ -289,7 +291,7 @@ const onFailure = (reason, error) => {
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it - leave `appSecret` out; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it - leave `appSecret` out; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it - use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it - it is definitive: the app requires its app secret and the client has none; pass `appSecret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `loginFromFile` builds - omit it or pass `""`; verification only needs app id + public key
