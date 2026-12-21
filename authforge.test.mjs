@@ -3668,6 +3668,42 @@ test("a client with an app secret sends it on login, validateLicense, renewal, s
   assert.deepEqual(Object.keys(activate).sort(), withSecret);
 });
 
+for (const ttlSeconds of [null, 7200]) {
+  test(`appVersion is sent on login, validateLicense, renewal and activateOffline (ttlSeconds ${ttlSeconds})`, async () => {
+    const [login, validate, heartbeat, renew, selfBan, activate] = await runTheFourCalls({
+      ttlSeconds,
+      appVersion: "  2.4.1-beta.2+build.7 ",
+    });
+    const base = ["appId", "appSecret", "licenseKey", "hwid", "nonce"];
+    for (const body of [login, validate, renew]) {
+      assert.deepEqual(Object.keys(body), [...base, ...(ttlSeconds ? ["ttlSeconds"] : []), "appVersion"]);
+      assert.equal(body.appVersion, "2.4.1-beta.2+build.7");
+    }
+    assert.deepEqual(Object.keys(activate), [...base, "appVersion"]);
+    assert.equal(activate.appVersion, "2.4.1-beta.2+build.7");
+    // A check-in and a self-ban do not carry it.
+    assert.deepEqual(Object.keys(heartbeat).sort(), ["appId", "hwid", "nonce", "sessionToken"]);
+    assert.ok(!Object.hasOwn(selfBan, "appVersion"));
+  });
+}
+
+test("no appVersion, or a blank one, sends no field", async () => {
+  for (const appVersion of [undefined, null, "", "   "]) {
+    for (const body of await runTheFourCalls({ appVersion })) {
+      assert.ok(!Object.hasOwn(body, "appVersion"), JSON.stringify(Object.keys(body)));
+    }
+  }
+});
+
+test("an appVersion that is not a string is refused at construction", () => {
+  for (const appVersion of [2.4, 2, false, ["2.4.1"], {}]) {
+    assert.throws(
+      () => clockClient("http://127.0.0.1:9", sessionSigner().publicKey, { appVersion }),
+      /^Error: appVersion must be a string or omitted$/,
+    );
+  }
+});
+
 test("app_secret_required is a known, definitive code", () => {
   assert.ok(knownServerErrors.includes("app_secret_required"));
   assert.ok(definitiveErrorCodes.includes("app_secret_required"));

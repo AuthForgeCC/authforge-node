@@ -95,6 +95,14 @@ export interface AuthForgeClientOptions {
   ttlSeconds?: number | null;
   /** Custom HWID / identity (e.g. `discord:123`, `tg:456`). */
   hwidOverride?: string | null;
+  /**
+   * The version of your own app, for example `2.4.1`. Sent with a login,
+   * `validateLicense()`, a renewal and `activateOffline()`, and recorded in
+   * the app's auth log; AuthForge decides nothing from it. Up to 64
+   * characters: letters, digits, spaces and `. _ + - ( )`; the server ignores
+   * a value of another form. Omitted, nothing is sent.
+   */
+  appVersion?: string | null;
 }
 
 export type ValidateLicenseSuccess = {
@@ -403,6 +411,8 @@ export declare class AuthForgeClient {
   readonly ttlSeconds: number | null;
   readonly autoRenew: boolean;
   readonly exitOnFailure: boolean;
+  /** The app's own version as given in the options, or `null`. */
+  readonly appVersion: string | null;
 
   login(licenseKey: string): Promise<boolean>;
   /**

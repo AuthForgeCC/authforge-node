@@ -786,6 +786,7 @@ export class AuthForgeClient {
     let onlineHeartbeat = false;
     let autoRenew = true;
     let exitOnFailure = false;
+    let appVersion = null;
     if (appId && typeof appId === "object" && !Array.isArray(appId)) {
       const options = appId;
       appId = options.appId;
@@ -801,6 +802,7 @@ export class AuthForgeClient {
       hwidOverride = options.hwidOverride ?? null;
       autoRenew = options.autoRenew ?? true;
       exitOnFailure = options.exitOnFailure ?? false;
+      appVersion = options.appVersion ?? null;
     }
 
     if (!appId || typeof appId !== "string") {
@@ -838,6 +840,9 @@ export class AuthForgeClient {
     if (!Number.isFinite(Number(heartbeatInterval)) || heartbeatInterval < 10) {
       throw new Error("heartbeatInterval must be >= 10");
     }
+    if (appVersion !== null && typeof appVersion !== "string") {
+      throw new Error("appVersion must be a string or omitted");
+    }
 
     this.appId = appId;
     this.appSecret = appSecret;
@@ -860,6 +865,10 @@ export class AuthForgeClient {
     // Server default is 24h; the server clamps requests to 1h..7d.
     const parsedTtl = Number.parseInt(String(ttlSeconds ?? ""), 10);
     this.ttlSeconds = Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
+    // The version of the app this SDK is part of ("2.4.1"), or null. Sent as
+    // `appVersion` with a login, validateLicense(), a renewal and
+    // activateOffline(); the server records it and decides nothing from it.
+    this.appVersion = appVersion?.trim() || null;
     // Renew a session that has lapsed (POST /auth/renew), and in the default
     // mode refresh one that is near its end with a check-in. Off = 2.0.1.
     this.autoRenew = Boolean(autoRenew);
@@ -1104,7 +1113,8 @@ export class AuthForgeClient {
    * HWID-bound `.authforge` file with one online call
    * (`POST /auth/offline/activate`), then run from that file.
    *
-   * Unlike air-gapped files this needs the app secret. A new machine costs
+   * Unlike air-gapped files this is an online call, and an app that requires
+   * its app secret needs it here too. A new machine costs
    * the app owner 2 credits; the same machine activating again gets the
    * identical file back for free (`replay`).
    *
@@ -1136,6 +1146,7 @@ export class AuthForgeClient {
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
+      ...this._appVersionField(),
     };
     let responseObject;
     try {
@@ -1244,6 +1255,14 @@ export class AuthForgeClient {
    */
   _appSecretField() {
     return this.appSecret ? { appSecret: this.appSecret } : {};
+  }
+
+  /**
+   * The `appVersion` field of a request body: left out entirely when the app
+   * did not give its version.
+   */
+  _appVersionField() {
+    return this.appVersion ? { appVersion: this.appVersion } : {};
   }
 
   async login(licenseKey) {
@@ -1545,6 +1564,7 @@ export class AuthForgeClient {
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
     }
+    Object.assign(body, this._appVersionField());
     let failure;
     try {
       const responseObject = await this._postJson("/auth/renew", body);
@@ -1679,6 +1699,7 @@ export class AuthForgeClient {
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
     }
+    Object.assign(body, this._appVersionField());
     // Network failures surface once, as login_failed / network_error.
     const responseObject = await this._postJson("/auth/validate", body);
     const expectedNonce = String(body.nonce ?? "").trim();
@@ -1707,6 +1728,7 @@ export class AuthForgeClient {
       if (this.ttlSeconds !== null) {
         body.ttlSeconds = this.ttlSeconds;
       }
+      Object.assign(body, this._appVersionField());
       const responseObject = await this._postJson("/auth/validate", body);
       const expectedNonce = String(body.nonce ?? "").trim();
       const parsed = this._parseValidateSuccess(responseObject, expectedNonce, {
