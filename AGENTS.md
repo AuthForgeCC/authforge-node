@@ -143,7 +143,7 @@ The client exposes `onlineHeartbeat` (boolean, the effective policy) and keeps a
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
 | `login(licenseKey)` | `Promise<boolean>` | Activates online: validates license, verifies signatures, starts the background check interval |
-| `validateLicense(licenseKey)` | `Promise<ValidateLicenseResult>` | Same validate + signatures as login; does not mutate session or start background checks; **never** calls `onFailure` or `process.exit`: use the result object |
+| `validateLicense(licenseKey)` | `Promise<ValidateLicenseResult>` | Same validate + signatures as login; does not mutate session or start background checks; **never** calls `onFailure` or `process.exit`: use the result object. On failure `code` is the bare code to compare (`revoked`, `network_error`, `timeout`, ...), `error.message` the text to log |
 | `loginFromFile(pathOrText)` | `boolean` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts background checks. Failures -> `onFailure("offline_login_failed", error)` + `false`; never `process.exit` |
 | `activateOffline(licenseKey, { path }?)` | `Promise<boolean>` | Self-serve offline activation: one `POST /auth/offline/activate` returns a lifetime file bound to this HWID; verified locally, written atomically to `path`, then an offline session starts (as `loginFromFile`). Failures reject with `AuthForgeError`; never `onFailure` / `process.exit` |
 | `verifyLicenseFile(pathOrText, options?)` | `VerifyLicenseFileResult` | Same offline checks without changing client state |

@@ -176,9 +176,10 @@ export type ValidateLicenseSuccess = {
 export type ValidateLicenseFailure = {
   valid: false;
   /**
-   * Machine-readable code (e.g. invalid_key, signature_mismatch, url_error: …).
-   * Exactly `rate_limited` for a rate limit; the server's explanation, when
-   * it gives one, is in `error.message`.
+   * Machine-readable code: the server's (`invalid_key`, `revoked`, ...) or
+   * the SDK's (`network_error`, `timeout`, `signature_mismatch`, ...), never
+   * a sentence. What there is to say beyond the code (the explanation of a
+   * `rate_limited`, what the connection reported) is in `error.message`.
    */
   code: string;
   error: Error;

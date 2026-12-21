@@ -105,6 +105,9 @@ const TRANSIENT_ERROR_CODES = new Set([
   "unknown_error",
 ]);
 const SERVER_ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+// The same for the SDK's own checks of an answer, some of which name a field
+// in its spelling (missing_sessionToken).
+const RESULT_CODE_RE = /^[a-z][A-Za-z0-9_]{0,63}$/;
 
 const SUCCESS_STATUSES = new Set(["ok", "success", "valid", "true", "1"]);
 
@@ -2052,15 +2055,21 @@ export class AuthForgeClient {
       };
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      // A binding mismatch, a rate limit and a missing app secret explain
-      // themselves in the message; `code` stays bare.
-      const code =
-        err instanceof AuthForgeError &&
-        (err.code === "signature_mismatch" || err.code === "rate_limited" || err.code === "app_secret_required")
-          ? err.code
-          : err.message;
-      return { valid: false, code, error: err };
+      return { valid: false, code: this._resultCode(err), error: err };
     }
+  }
+
+  /**
+   * The `code` of a failed `validateLicense()`: an `AuthForgeError`'s own
+   * code. Any other error is one of the SDK's checks of the answer, whose
+   * message is the code itself (`nonce_mismatch`, `missing_sessionToken`,
+   * ...); a message that is not a code is `unknown_error`.
+   */
+  _resultCode(error) {
+    if (error instanceof AuthForgeError) {
+      return error.code;
+    }
+    return RESULT_CODE_RE.test(error.message) ? error.message : "unknown_error";
   }
 
   /**

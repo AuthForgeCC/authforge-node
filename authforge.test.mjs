@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import test from "node:test";
 import { createPrivateKey, generateKeyPairSync, sign as signEd25519 } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -285,6 +286,62 @@ test("validateLicense returns structured failure without starting heartbeat", as
   assert.equal(result.valid, false);
   assert.equal(result.code, "invalid_key");
   assert.equal(client._heartbeatStarted, false);
+});
+
+test("validateLicense reports network_error and timeout as the code, and what happened in the message", async () => {
+  const dnsFailure = Object.assign(new Error("getaddrinfo ENOTFOUND auth.authforge.invalid"), { code: "ENOTFOUND" });
+  const cases = [
+    // A closed local port, a server that never answers, and a DNS failure
+    // (made in the socket layer, so no lookup leaves the machine).
+    ["network_error", { apiBaseUrl: "http://127.0.0.1:9" }],
+    ["timeout", { hanging: true }],
+    ["network_error", { apiBaseUrl: "http://localhost:9", lookup: (_host, _options, done) => done(dnsFailure) }],
+  ];
+  const run = async (code, apiBaseUrl) => {
+    const { client, failures, sleeps } = await onlineClient(apiBaseUrl);
+    client.logout();
+    client.requestTimeout = 1;
+    const result = await client.validateLicense("license-key");
+    assert.equal(result.valid, false);
+    assert.equal(result.code, code);
+    assertTransient(result.error, code);
+    assert.match(result.error.message, /^url_error: ./);
+    assert.deepEqual(sleeps, [2], "one network retry");
+    assert.deepEqual(failures, [], "validateLicense never calls onFailure");
+  };
+  for (const [code, { apiBaseUrl, hanging, lookup }] of cases) {
+    if (hanging) {
+      await withServer(() => null, (url) => run(code, url));
+      continue;
+    }
+    const realLookup = dns.lookup;
+    if (lookup) {
+      dns.lookup = lookup;
+    }
+    try {
+      await run(code, apiBaseUrl);
+    } finally {
+      dns.lookup = realLookup;
+    }
+  }
+});
+
+test("validateLicense keeps the SDK's own codes, and a message that is not a code is unknown_error", async () => {
+  const { client } = await onlineClient("http://127.0.0.1:9");
+  client.logout();
+  for (const [message, code] of [
+    ["nonce_mismatch", "nonce_mismatch"],
+    ["missing_sessionToken", "missing_sessionToken"],
+    ["invalid_json_response", "invalid_json_response"],
+    ["Cannot read properties of undefined", "unknown_error"],
+  ]) {
+    client._postJson = async () => {
+      throw new Error(message);
+    };
+    const result = await client.validateLicense("license-key");
+    assert.equal(result.code, code);
+    assert.equal(result.error.message, message);
+  }
 });
 
 // ---------------------------------------------------------------------------
