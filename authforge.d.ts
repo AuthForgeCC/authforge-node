@@ -99,8 +99,9 @@ export interface AuthForgeClientOptions {
    * The version of your own app, for example `2.4.1`. Sent with a login,
    * `validateLicense()`, a renewal and `activateOffline()`, and recorded in
    * the app's auth log; AuthForge decides nothing from it. Up to 64
-   * characters: letters, digits, spaces and `. _ + - ( )`; the server ignores
-   * a value of another form. Omitted, nothing is sent.
+   * characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with
+   * a letter or a digit; the server ignores a value of another form. Omitted,
+   * nothing is sent.
    */
   appVersion?: string | null;
 }

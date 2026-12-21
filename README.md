@@ -105,7 +105,7 @@ You can also copy `authforge.mjs` directly into your project if you prefer a sin
 | `requestTimeout` | `number` | `15` | HTTP request timeout in seconds |
 | `ttlSeconds` | `number \| null` | `null` (server default: 86400) | Requested grace period duration (session TTL) in seconds. Server clamps to `[3600, 604800]` (1h to 7d); preserved across online check-ins. |
 | `hwidOverride` | `string \| null` | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of machine fingerprinting. |
-| `appVersion` | `string \| null` | `null` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Left out, nothing is sent. |
+| `appVersion` | `string \| null` | `null` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -263,7 +263,7 @@ If your app requires its app secret, add `appSecret: "YOUR_APP_SECRET"`: see [Wi
 
 `activateOffline(licenseKey, { path })`:
 
-1. Posts `{ appId, licenseKey, hwid, nonce }` (and `appSecret` when the client has one) to `POST /auth/offline/activate`, with the same HWID `login()` sends and the same retries (`rate_limited` after 2s then 5s, one network retry).
+1. Posts `{ appId, licenseKey, hwid, nonce }` (and `appSecret` and `appVersion` when the client has them) to `POST /auth/offline/activate`, with the same HWID `login()` sends and the same retries (`rate_limited` after 2s then 5s, one network retry).
 2. Verifies the returned file locally (signature against your `publicKey` list, app id, this machine's HWID) **before** writing anything.
 3. With `path`, writes the file atomically (temp file in the same directory, then rename) and creates parent directories. Without `path`, nothing is saved.
 4. Starts an offline session exactly like `loginFromFile()`: `getSessionKind()` is `"offline"`, variables and `getOfflineLicense()` are set, no background checks start.

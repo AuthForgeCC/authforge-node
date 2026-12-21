@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`appVersion`**: a new option (options object only) for the version of your own app, for example `2.4.1`. It is sent as `appVersion` with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Anything but a string throws at construction. An app that does not use it sends exactly what it sent before.
+- **`appVersion`**: a new option (options object only) for the version of your own app, for example `2.4.1`. It is sent as `appVersion` with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Anything but a string throws at construction. An app that does not use it sends exactly what it sent before.
 
 ## 3.1.0
 
