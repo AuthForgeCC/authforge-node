@@ -11,7 +11,7 @@
 
 ### Fixes
 
-- **`validateLicense()` returns the documented code on a network failure.** When the request reached no server, `code` in the result is now `network_error`, or `timeout` when the time ran out. Until now it held the error's message (`url_error: <what the connection reported>`), so an app that compared the code with `network_error` or `timeout` never matched. The text is still in `error.message`. **Check this when upgrading** if your app looks for `url_error` in `code`: compare with `network_error` and `timeout`, or read `error.message`. `login()`, check-ins, renewals, `activateOffline()` and `selfBan()` already reported these codes and are unchanged.
+- **`validateLicense()` returns the documented code on a network failure.** When the request got no complete answer from the server, `code` in the result is now `network_error`, or `timeout` when the time ran out. Until now it held the error's message (`url_error: <what the connection reported>`), so an app that compared the code with `network_error` or `timeout` never matched. The text is still in `error.message`. **Check this when upgrading** if your app looks for `url_error` in `code`: compare with `network_error` and `timeout`, or read `error.message`. `login()`, check-ins, renewals, `activateOffline()` and `selfBan()` already reported these codes and are unchanged.
 - `code` is never a sentence: a failure without a code of its own is `unknown_error`, as `getLastFailure().code` is after `login()`. Every other code is the same as before.
 
 ## 3.1.0
