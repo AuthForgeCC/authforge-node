@@ -24,6 +24,7 @@ import {
   transientErrorCodes,
   verifyLicenseFile,
   verifyPayloadSignatureEd25519,
+  defaultMessageStatePath,
 } from "./authforge.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -3801,6 +3802,7 @@ async function messageVectors() {
       appSecret: null,
       hwidOverride: "testhwid",
       onlineHeartbeat: true,
+      messageStatePath: "",
       ...overrides,
     });
     clocks.wall = serverNow;
@@ -3929,6 +3931,7 @@ async function withMessageServer(fn) {
         clockClient(url, signer.publicKey, {
           onlineHeartbeat: true,
           onMessage: ({ id }) => state.received.push(id),
+          messageStatePath: "",
           ...overrides,
         });
       await fn({ state, start, requests });
@@ -3956,7 +3959,44 @@ test("a show-once message is delivered once across restarts, the others once per
   );
 });
 
-test("without messageStatePath a show-once message comes once per start; without a callback no file is written", async () => {
+test("without messageStatePath the file is in the user's data folder", async () => {
+  await withTempDir((dir) =>
+    withMessageServer(async ({ state, start }) => {
+      const sub = path.join(dir, "state");
+      const name = path.join("messages", "b58b0cb4ecdea3c65311b4ca8833fe47.json");
+      for (const [platform, env, expected] of [
+        ["win32", { LOCALAPPDATA: dir, HOME: sub }, [dir, "AuthForge", name]],
+        ["darwin", { HOME: dir }, [dir, "Library", "Application Support", "AuthForge", name]],
+        ["linux", { HOME: dir }, [dir, ".local", "state", "authforge", name]],
+        ["linux", { HOME: dir, XDG_STATE_HOME: sub }, [sub, "authforge", name]],
+        ["win32", {}, null],
+        ["darwin", {}, null],
+        ["linux", { HOME: "" }, null],
+        ["linux", { HOME: "relative" }, null],
+      ]) {
+        assert.equal(defaultMessageStatePath("test-app", platform, env), expected && path.join(...expected));
+      }
+
+      const names = ["LOCALAPPDATA", "HOME", "XDG_STATE_HOME"];
+      const before = names.map((key) => process.env[key]);
+      names.forEach((key) => (process.env[key] = dir));
+      try {
+        state.fields = { appMessages: [ONCE] };
+        for (let i = 0; i < 2; i += 1) {
+          const { client } = start({ messageStatePath: undefined });
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+          assert.ok(client.messageStatePath.startsWith(dir));
+          assert.deepEqual(JSON.parse(await readFile(client.messageStatePath, "utf8")), { shownMessages: ["msg_1"] });
+        }
+        assert.deepEqual(state.received, ["msg_1"]);
+      } finally {
+        names.forEach((key, i) => (before[i] === undefined ? delete process.env[key] : (process.env[key] = before[i])));
+      }
+    }),
+  );
+});
+
+test("with the file turned off a show-once message comes once per start; without a callback no file is written", async () => {
   await withTempDir((dir) =>
     withMessageServer(async ({ state, start }) => {
       state.fields = { appMessages: [ONCE] };
@@ -4104,7 +4144,7 @@ test("validateLicense delivers no message, and the message options are checked a
     const { client } = start();
     assert.equal((await client.validateLicense(CLOCK_LICENSE_KEY)).valid, true);
     assert.deepEqual([state.received, client.getAppMessages()], [[], []]);
-    for (const options of [{ onMessage: "log" }, { messageStatePath: "" }, { messageStatePath: 5 }]) {
+    for (const options of [{ onMessage: "log" }, { messageStatePath: 5 }]) {
       assert.throws(() => start(options), /^Error: (onMessage|messageStatePath) must be a/);
     }
   });

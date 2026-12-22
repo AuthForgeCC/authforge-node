@@ -16,7 +16,7 @@ import { mkdir, open, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
-import { basename, dirname, join, win32 as win32Path } from "node:path";
+import { basename, dirname, isAbsolute, join, win32 as win32Path } from "node:path";
 import { performance } from "node:perf_hooks";
 import { clearInterval as clearIntervalTimer, setInterval as setIntervalTimer } from "node:timers";
 
@@ -285,6 +285,30 @@ function signedAppVersion(payload, field) {
 
 /** How many delivered show-once messages the state file remembers. */
 const MESSAGE_STATE_LIMIT = 500;
+
+/**
+ * The message state file of an app that names none: one per app in the user's
+ * own data folder, the same for every AuthForge SDK. `null` when there is no
+ * such folder (a service without `HOME`).
+ */
+export function defaultMessageStatePath(appId, platform = process.platform, env = process.env) {
+  const home = env.HOME || "";
+  let folder = "AuthForge";
+  let base;
+  if (platform === "win32") {
+    base = env.LOCALAPPDATA || "";
+  } else if (platform === "darwin") {
+    base = home && join(home, "Library", "Application Support");
+  } else {
+    folder = "authforge";
+    base = env.XDG_STATE_HOME || (home && join(home, ".local", "state"));
+  }
+  if (!isAbsolute(base)) {
+    return null;
+  }
+  const name = createHash("sha256").update(appId, "utf8").digest("hex").slice(0, 32);
+  return join(base, folder, "messages", `${name}.json`);
+}
 
 /**
  * The ids in the message state file; none when there is no file yet. Throws
@@ -975,8 +999,8 @@ export class AuthForgeClient {
     if (onMessage !== null && typeof onMessage !== "function") {
       throw new Error("onMessage must be a function or omitted");
     }
-    if (messageStatePath !== null && (typeof messageStatePath !== "string" || messageStatePath === "")) {
-      throw new Error("messageStatePath must be a non-empty string or omitted");
+    if (messageStatePath !== null && typeof messageStatePath !== "string") {
+      throw new Error("messageStatePath must be a string or omitted");
     }
 
     this.appId = appId;
@@ -1007,7 +1031,8 @@ export class AuthForgeClient {
     // Called with each new message of the app's owner; see _deliverMessages().
     this.onMessage = onMessage;
     // Where delivered show-once messages are remembered, or null.
-    this.messageStatePath = messageStatePath;
+    // `""` turns the file off.
+    this.messageStatePath = messageStatePath === null ? defaultMessageStatePath(appId) : messageStatePath || null;
     this._deliveredMessageIds = new Set();
     this._messageStateWarned = false;
     // Renew a session that has lapsed (POST /auth/renew), and in the default

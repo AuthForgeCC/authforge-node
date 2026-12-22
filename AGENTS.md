@@ -117,7 +117,7 @@ This default configuration activates online once and then runs on the signed ses
 | `hwidOverride` | `string \| null` | no | `null` | Optional custom HWID/subject string. When set to a non-empty value (for example `tg:123456789`), the SDK sends it instead of generating a machine fingerprint. |
 | `appVersion` | `string \| null` | no | `null` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
 | `onMessage` | `(message: AppMessage) => void \| null` | no | `null` | Receives each new message you wrote to your users in the dashboard. Also called from the background check |
-| `messageStatePath` | `string \| null` | no | `null` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
+| `messageStatePath` | `string \| null` | no | `null` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `messageStatePath: ""` writes no file, and such a message then comes once per start |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -215,14 +215,13 @@ const client = new AuthForgeClient({
   // ...
   appVersion: APP_VERSION,
   onMessage: (message) => showNotice(message.title, message.body), // plain text: textContent, never innerHTML
-  messageStatePath: stateFile,
 });
 if ((await client.login(licenseKey)) && client.isUpdateRequired()) {
   showNotice("Update needed", `Version ${client.getMinAppVersion()} or newer is supported.`);
 }
 ```
 
-`onMessage` gets each message once per client, before the login call returns or from a background check. `messageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `getAppMessages()` lists all current ones. `isUpdateRequired()` is `null` when the SDK cannot tell (no session, or `appVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`onMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `messageStatePath` names another one, and `messageStatePath: ""` writes none. `getAppMessages()` lists all current ones. `isUpdateRequired()` is `null` when the SDK cannot tell (no session, or `appVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 

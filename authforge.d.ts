@@ -111,8 +111,8 @@ export interface AuthForgeClientOptions {
    * Called with each new message of the app's owner: on `login()`,
    * `loginFromFile()` and `activateOffline()` before they return, and after a
    * background check that brought one. Each message once per client, by its
-   * id. A `showOnce` message is delivered once across restarts when
-   * `messageStatePath` is set, and once per start without it.
+   * id. A `showOnce` message is delivered once across restarts (see
+   * `messageStatePath`).
    *
    * Return soon. An error it throws (or a promise it returns that rejects) is
    * written to stderr as one line; nothing else happens, except that a
@@ -121,12 +121,14 @@ export interface AuthForgeClientOptions {
    */
   onMessage?: ((message: AppMessage) => void | Promise<void>) | null;
   /**
-   * A file in which the SDK remembers which `showOnce` messages `onMessage`
-   * has received. Choose a place your app may write to and keeps between
-   * starts, for example in its per-user data folder. The SDK creates the file
-   * and its folder when the first such message is delivered; it holds the
-   * ids of the messages and nothing else. A file the SDK did not write is
-   * never overwritten. Omitted, the SDK writes no file.
+   * The file in which the SDK remembers which `showOnce` messages `onMessage`
+   * has received. Omitted, it is a file for this app in the user's own data
+   * folder: `%LOCALAPPDATA%\AuthForge\messages` on Windows,
+   * `~/Library/Application Support/AuthForge/messages` on macOS, otherwise
+   * `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`.
+   * The SDK creates the file and its folder when the first such message is
+   * delivered; it holds the ids of the messages and nothing else. A file the
+   * SDK did not write is never overwritten. With `""` the SDK writes no file.
    */
   messageStatePath?: string | null;
 }
@@ -326,6 +328,16 @@ export interface CreateActivationRequestOptions {
 /** Armored `.authforge-request` text from explicit fields. */
 export declare function formatActivationRequest(fields: ActivationRequestFields): string;
 
+/**
+ * The message state file of an app that names none (see `messageStatePath`),
+ * or `null` when the user has no data folder.
+ */
+export declare function defaultMessageStatePath(
+  appId: string,
+  platform?: string,
+  env?: Record<string, string | undefined>,
+): string | null;
+
 /** HWID v2: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` as lowercase hex. */
 export declare function hwidFromMachineId(appId: string, machineId: string): string;
 /** Trimmed, lowercased OS machine id, or `null` if it is not a usable id. */
@@ -460,6 +472,7 @@ export declare class AuthForgeClient {
   /** The app's own version as given in the options, or `null`. */
   readonly appVersion: string | null;
   readonly onMessage: ((message: AppMessage) => void | Promise<void>) | null;
+  /** The file in use, or `null` when the SDK writes none. */
   readonly messageStatePath: string | null;
 
   login(licenseKey: string): Promise<boolean>;

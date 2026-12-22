@@ -108,7 +108,7 @@ You can also copy `authforge.mjs` directly into your project if you prefer a sin
 | `hwidOverride` | `string \| null` | `null` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of machine fingerprinting. |
 | `appVersion` | `string \| null` | `null` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
 | `onMessage` | `(message: AppMessage) => void \| null` | `null` | Receives each new message you wrote to your users in the dashboard. See [Remote messages](#remote-messages-and-the-minimum-version). |
-| `messageStatePath` | `string \| null` | `null` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. |
+| `messageStatePath` | `string \| null` | `null` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `messageStatePath: ""` writes no file, and such a message then comes once per start. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -319,7 +319,6 @@ const client = new AuthForgeClient({
   onMessage: (message) => {
     console.log(message.severity, message.title, message.body, message.link);
   },
-  messageStatePath: path.join(dataDir, "authforge-messages.json"), // your app's per-user data folder
 });
 
 if ((await client.login(licenseKey)) && client.isUpdateRequired()) {
@@ -329,7 +328,7 @@ if ((await client.login(licenseKey)) && client.isUpdateRequired()) {
 
 - **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
 - `onMessage` receives each message once per client: during `login()`, `loginFromFile()` and `activateOffline()`, before they return, and from the background check that brings a new one. With `onlineHeartbeat: true` that is within one check-in interval. Editing a message does not deliver it again. If the callback throws, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
-- **Show once.** A message marked **Show once** is delivered once on each computer when you use `messageStatePath`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. Without `messageStatePath` the SDK writes no file, and such a message is delivered once per start.
+- **Show once.** A message marked **Show once** is delivered once on each computer (for each user of it). The SDK remembers its id in a file, which it creates when it delivers the first such message: `%LOCALAPPDATA%\AuthForge\messages` on Windows, `~/Library/Application Support/AuthForge/messages` on macOS, otherwise `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`, one file per app with nothing but ids in it. `messageStatePath` names another file, and `messageStatePath: ""` turns it off: the SDK then writes no file, and such a message is delivered once per start. The SDK never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message.
 - `getAppMessages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
 - `isUpdateRequired()` compares `appVersion` with `getMinAppVersion()`, and `isUpdateAvailable()` with `getLatestAppVersion()`: `true` when your app is older, `false` when it is not, or when you set no such version. The answer is `null` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
 - `validateLicense()` delivers no message. An offline file holds the messages and versions from when it was made.
