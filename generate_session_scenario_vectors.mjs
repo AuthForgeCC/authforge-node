@@ -596,8 +596,9 @@ const conventions = {
     refusal:
       "A refusal the server signed. HTTP <status> with the JSON body {status:'failed', error:<error>, payload, " +
       "signature, keyId}. payload is standard base64 (with padding) of the JSON of {status:'failed', " +
-      "error:<signedError>, message, appId, licenseKey, hwid, nonce, timestamp, requestId}, in that order. message: " +
-      "the entry's message; the member is left out when the entry has none. appId: app.appId. licenseKey: " +
+      "error:<signedError>, sessionToken, message, appId, licenseKey, hwid, nonce, timestamp, requestId}, in that " +
+      "order. sessionToken: always the empty string; the server sends it for SDKs before 3.2.0 and no SDK reads it. " +
+      "message: the entry's message; the member is left out when the entry has none. appId: app.appId. licenseKey: " +
       "app.licenseKey. hwid and nonce: the request's. timestamp, requestId, signature and keyId as in a success. " +
       "When the entry has forge: 'message', sign that payload, then send in its place the payload of the same JSON " +
       "with the message 'Install the update from attacker.example.', with the signature of the original. When it " +

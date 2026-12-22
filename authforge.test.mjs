@@ -4880,6 +4880,7 @@ async function startScenarioServer(vectors) {
         const refusal = {
           status: "failed",
           error: entry.signedError,
+          sessionToken: "",
           ...(entry.message !== undefined ? { message: entry.message } : {}),
           appId: vectors.app.appId,
           licenseKey: vectors.app.licenseKey,
