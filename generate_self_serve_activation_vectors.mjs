@@ -263,8 +263,8 @@ function build() {
     request: {
       method: "POST",
       path: "/auth/offline/activate",
-      bodyFields: ["appId", "appSecret", "licenseKey", "hwid", "nonce"],
-      note: "Body must carry exactly these fields: appId, appSecret and licenseKey from config, hwid equal to the HWID login() would send, and a fresh nonce from the SDK's existing generator.",
+      bodyFields: ["appId", "appSecret", "licenseKey", "hwid", "nonce", "hwidSource"],
+      note: "Body must carry exactly these fields: appId, appSecret and licenseKey from config, hwid equal to the HWID login() would send, a fresh nonce from the SDK's existing generator, and hwidSource, which is \"override\" for a client built with the HWID override.",
     },
     expectations: {
       activated:

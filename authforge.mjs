@@ -865,6 +865,50 @@ const MACHINE_ID_COMMAND_TIMEOUT_MS = 2000;
 // once more with this deadline before the SDK falls back to the legacy
 // fingerprint (a slow start at logon, an antivirus scan of the new process).
 const MACHINE_ID_RETRY_TIMEOUT_MS = 5000;
+// What a request says about the HWID it carries (hwid_vectors.json, "report").
+// Fixed words only: the server records them and decides nothing from them.
+const HWID_SOURCES = ["machine-id", "legacy", "override"];
+const HWID_READS = ["first", "retry", "late"];
+const HWID_FALLBACK_REASONS = ["no-source", "no-file", "bad-file", "not-started", "timeout", "failed", "no-id", "registry", "error"];
+const HWID_FALLBACK_ADDRESSES = ["found", "none"];
+
+/** The fixed words of the HWID report, as `hwid_vectors.json` lists them. */
+export const hwidReportWords = Object.freeze({
+  sources: Object.freeze([...HWID_SOURCES]),
+  reads: Object.freeze([...HWID_READS]),
+  fallbackReasons: Object.freeze([...HWID_FALLBACK_REASONS]),
+  fallbackAddresses: Object.freeze([...HWID_FALLBACK_ADDRESSES]),
+});
+
+/**
+ * The request fields that say where an HWID came from: `hwidSource`, and
+ * with it `hwidRead` (which read gave the machine id) or
+ * `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back to
+ * the legacy fingerprint, and whether that has a network address). A word
+ * outside the fixed lists is an error, never a field.
+ * @param {{ source: string, read?: string, reason?: string, address?: string }} state
+ * @returns {Record<string, string>}
+ */
+export function hwidReportFields(state) {
+  const word = (list, value, name) => {
+    if (!list.includes(value)) {
+      throw new Error(`${name} is not a word of the HWID report`);
+    }
+    return value;
+  };
+  const source = word(HWID_SOURCES, state?.source, "source");
+  if (source === "machine-id") {
+    return { hwidSource: source, hwidRead: word(HWID_READS, state.read, "read") };
+  }
+  if (source === "legacy") {
+    return {
+      hwidSource: source,
+      hwidFallbackReason: word(HWID_FALLBACK_REASONS, state.reason, "reason"),
+      hwidFallbackAddress: word(HWID_FALLBACK_ADDRESSES, state.address, "address"),
+    };
+  }
+  return { hwidSource: source };
+}
 const LINUX_MACHINE_ID_PATHS = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 const MACOS_IOREG = "/usr/sbin/ioreg";
 // Where reg.exe is on every standard Windows install. See _regExePath().
@@ -918,6 +962,14 @@ export function parseRegQueryMachineGuid(output) {
     }
   }
   return null;
+}
+
+/** The `hwidFallbackReason` word for a machine id command that gave no output. */
+function commandFailureCode(result) {
+  if (result.error) {
+    return result.error.code === "ETIMEDOUT" ? "timeout" : "not-started";
+  }
+  return "failed";
 }
 
 /** Why a machine id command gave no output: for the fallback warning. */
@@ -1099,9 +1151,20 @@ export class AuthForgeClient {
     // { reason, code, error } of the last failure reported with a reason;
     // see getLastFailure().
     this._lastFailure = null;
-    // Sets _hwidSource too; see getHwidSource().
-    this._hwidSource = null;
-    this._hwid = this._resolveHwid(hwidOverride);
+    // The HWID with its source, or null while it is pending: the machine id
+    // could not be read here, and the first use reads it once more before
+    // any fallback. See _settleHwid().
+    this._hwidState = this._resolveHwid(hwidOverride);
+  }
+
+  /** The settled HWID. Reading it settles a pending one. */
+  get _hwid() {
+    return this._settleHwid().hwid;
+  }
+
+  /** The settled HWID's source. Reading it settles a pending one. */
+  get _hwidSource() {
+    return this._settleHwid().source;
   }
 
   /**
@@ -1297,8 +1360,8 @@ export class AuthForgeClient {
   /**
    * Where the HWID in use comes from: `"machine-id"` (the OS machine id),
    * `"legacy"` (the pre-2.0 fingerprint, used only when the machine id could
-   * not be read; a warning on stderr at construction said why) or
-   * `"override"` (`hwidOverride`).
+   * not be read at construction and again at the first use of the HWID; a
+   * warning on stderr then says why) or `"override"` (`hwidOverride`).
    */
   getHwidSource() {
     return this._hwidSource;
@@ -1443,6 +1506,7 @@ export class AuthForgeClient {
       hwid: this._hwid,
       nonce: this._generateNonce(),
       ...this._appVersionField(),
+      ...this._hwidReportFields(),
     };
     let responseObject;
     try {
@@ -1560,6 +1624,16 @@ export class AuthForgeClient {
    */
   _appVersionField() {
     return this.appVersion ? { appVersion: this.appVersion } : {};
+  }
+
+  /**
+   * What a validation, a renewal and an offline activation say about the
+   * HWID they carry: where it came from, which read gave the machine id, or
+   * why the SDK fell back and whether the fallback has a network address.
+   * The server records it in the auth log and decides nothing from it.
+   */
+  _hwidReportFields() {
+    return hwidReportFields(this._settleHwid());
   }
 
   async login(licenseKey) {
@@ -1925,7 +1999,7 @@ export class AuthForgeClient {
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
     }
-    Object.assign(body, this._appVersionField());
+    Object.assign(body, this._appVersionField(), this._hwidReportFields());
     let failure;
     try {
       const responseObject = await this._postJson("/auth/renew", body);
@@ -2060,7 +2134,7 @@ export class AuthForgeClient {
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
     }
-    Object.assign(body, this._appVersionField());
+    Object.assign(body, this._appVersionField(), this._hwidReportFields());
     // Network failures surface once, as login_failed / network_error.
     const responseObject = await this._postJson("/auth/validate", body);
     const expectedNonce = String(body.nonce ?? "").trim();
@@ -2089,7 +2163,7 @@ export class AuthForgeClient {
       if (this.ttlSeconds !== null) {
         body.ttlSeconds = this.ttlSeconds;
       }
-      Object.assign(body, this._appVersionField());
+      Object.assign(body, this._appVersionField(), this._hwidReportFields());
       const responseObject = await this._postJson("/auth/validate", body);
       const expectedNonce = String(body.nonce ?? "").trim();
       const parsed = this._parseValidateSuccess(responseObject, expectedNonce, {
@@ -2485,28 +2559,41 @@ export class AuthForgeClient {
   }
 
   /**
-   * This machine's HWID with its source: the OS machine id, or the legacy
-   * fingerprint (and the reason) when the machine id cannot be read.
+   * This machine's HWID with its source, read now and on its own (no
+   * override, and not this client's settled state): the OS machine id, or
+   * the legacy fingerprint (and the reason) when the machine id cannot be
+   * read.
    */
   _machineHwid() {
-    const { machineId, reason } = this._readMachineId();
-    if (machineId !== null) {
-      return { hwid: hwidFromMachineId(this.appId, machineId), source: "machine-id", reason: null };
+    const read = this._readMachineId(false);
+    if (read.machineId !== null) {
+      return { hwid: hwidFromMachineId(this.appId, read.machineId), source: "machine-id", reason: null };
     }
+    return { ...this._legacyHwid(read), reason: read.reason };
+  }
+
+  /** The legacy fallback for a read that failed, as the settled state. */
+  _legacyHwid(read) {
+    const mac = this._safeMacAddress();
     return {
-      hwid: hwidFromMachineId(this.appId, `legacy:${this._legacyFingerprint()}`),
+      hwid: hwidFromMachineId(this.appId, `legacy:${this._legacyFingerprint(mac)}`),
       source: "legacy",
-      reason,
+      reason: read.code,
+      address: mac === "unavailable" ? "none" : "found",
     };
   }
 
   /**
-   * The OS machine id, normalized: `{ machineId, reason }`, with `machineId`
-   * `null` and `reason` saying why when it cannot be read. Linux reads
+   * The OS machine id, normalized: `{ machineId, reason, code, attempt }`.
+   * Without an id, `machineId` is `null`, `reason` says why in words (for
+   * the warning) and `code` is its `hwidFallbackReason` word. `attempt` is
+   * 2 when the second run of a command gave the id. Linux reads
    * /etc/machine-id (then /var/lib/dbus/machine-id), Windows asks reg.exe
-   * for MachineGuid and macOS asks ioreg for IOPlatformUUID.
+   * for MachineGuid and macOS asks ioreg for IOPlatformUUID. `late` is the
+   * read at the first use of the HWID: a command runs once, with the longer
+   * deadline.
    */
-  _readMachineId() {
+  _readMachineId(late = false) {
     const platform = this._machineIdPlatform();
     try {
       if (platform === "linux") {
@@ -2515,9 +2602,9 @@ export class AuthForgeClient {
       if (platform === "win32") {
         const regExe = this._regExePath();
         if (regExe === null) {
-          return { machineId: null, reason: "reg.exe not found" };
+          return { machineId: null, reason: "reg.exe not found", code: "no-source", attempt: 1 };
         }
-        return this._machineIdFromCommand("reg.exe", regExe, REG_QUERY_MACHINE_GUID, parseRegQueryMachineGuid);
+        return this._machineIdFromCommand("reg.exe", regExe, REG_QUERY_MACHINE_GUID, parseRegQueryMachineGuid, late);
       }
       if (platform === "darwin") {
         return this._machineIdFromCommand(
@@ -2525,16 +2612,18 @@ export class AuthForgeClient {
           MACOS_IOREG,
           ["-rd1", "-c", "IOPlatformExpertDevice"],
           parseIoregPlatformUuid,
+          late,
         );
       }
-      return { machineId: null, reason: `no machine id source on ${platform}` };
+      return { machineId: null, reason: `no machine id source on ${platform}`, code: "no-source", attempt: 1 };
     } catch (error) {
-      return { machineId: null, reason: `unexpected error: ${error?.message ?? error}` };
+      return { machineId: null, reason: `unexpected error: ${error?.message ?? error}`, code: "error", attempt: 1 };
     }
   }
 
   _readLinuxMachineId() {
     const problems = [];
+    let code = "no-file";
     for (const file of LINUX_MACHINE_ID_PATHS) {
       let text;
       try {
@@ -2545,32 +2634,37 @@ export class AuthForgeClient {
       }
       const machineId = normalizeMachineId(text);
       if (machineId) {
-        return { machineId, reason: null };
+        return { machineId, reason: null, code: null, attempt: 1 };
       }
       problems.push(`${file}: not a machine id`);
+      code = "bad-file";
     }
-    return { machineId: null, reason: problems.join("; ") };
+    return { machineId: null, reason: problems.join("; "), code, attempt: 1 };
   }
 
   /**
    * Run a machine id command (absolute path, no shell, no window) with a
-   * 2 s deadline; when it could not start or did not answer in time, run it
-   * once more with 5 s before giving up. A command that ran and failed is
-   * not retried.
+   * 2 s deadline; when it could not start, did not answer in time or exited
+   * with an error, run it once more with 5 s before giving up. A command
+   * that exited cleanly without an id in its output is not run again. The
+   * late read is one run with 5 s.
    */
-  _machineIdFromCommand(name, file, args, parse) {
-    let result = this._runMachineIdCommand(file, args, MACHINE_ID_COMMAND_TIMEOUT_MS);
-    if (result.error) {
+  _machineIdFromCommand(name, file, args, parse, late = false) {
+    const failed = (run) => Boolean(run.error) || run.status !== 0;
+    let attempt = 1;
+    let result = this._runMachineIdCommand(file, args, late ? MACHINE_ID_RETRY_TIMEOUT_MS : MACHINE_ID_COMMAND_TIMEOUT_MS);
+    if (!late && failed(result)) {
+      attempt = 2;
       result = this._runMachineIdCommand(file, args, MACHINE_ID_RETRY_TIMEOUT_MS);
     }
-    if (result.error || result.status !== 0) {
-      return { machineId: null, reason: describeCommandFailure(name, result) };
+    if (failed(result)) {
+      return { machineId: null, reason: describeCommandFailure(name, result), code: commandFailureCode(result), attempt };
     }
     const machineId = normalizeMachineId(parse(result.stdout));
     if (machineId === null) {
-      return { machineId: null, reason: `${name} printed no usable machine id` };
+      return { machineId: null, reason: `${name} printed no usable machine id`, code: "no-id", attempt };
     }
-    return { machineId, reason: null };
+    return { machineId, reason: null, code: null, attempt };
   }
 
   _runMachineIdCommand(file, args, timeoutMs) {
@@ -2621,28 +2715,54 @@ export class AuthForgeClient {
   }
 
   // Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
-  _legacyFingerprint() {
-    const mac = this._safeMacAddress();
+  _legacyFingerprint(mac = this._safeMacAddress()) {
     const cpu = this._safeCpuInfo();
     const host = this._safeHostname();
     const material = `mac:${mac}|cpu:${cpu}|host:${host}`;
     return createHash("sha256").update(material, "utf8").digest("hex");
   }
 
+  /**
+   * At construction: the settled HWID for an override or a machine id that
+   * was read, or `null` (pending) when the machine id could not be read.
+   * Nothing is decided then: see _settleHwid().
+   */
   _resolveHwid(hwidOverride) {
     if (typeof hwidOverride === "string") {
       const trimmed = hwidOverride.trim();
       if (trimmed) {
-        this._hwidSource = "override";
-        return trimmed;
+        return { hwid: trimmed, source: "override" };
       }
     }
-    const { hwid, source, reason } = this._machineHwid();
-    this._hwidSource = source;
-    if (source === "legacy") {
-      console.warn(`AuthForge: could not read the OS machine id (${reason}); using the legacy fingerprint as the HWID`);
+    const read = this._readMachineId(false);
+    if (read.machineId === null) {
+      return null;
     }
-    return hwid;
+    return {
+      hwid: hwidFromMachineId(this.appId, read.machineId),
+      source: "machine-id",
+      read: read.attempt === 2 ? "retry" : "first",
+    };
+  }
+
+  /**
+   * The HWID with its source, fixed from here on. A client whose machine id
+   * could not be read at construction reads it once more at the first use
+   * of the HWID (a slow start at logon may be over by then) and falls back
+   * to the legacy fingerprint, with one warning, only when that fails too.
+   * One client never reports two HWIDs.
+   */
+  _settleHwid() {
+    if (this._hwidState === null) {
+      const read = this._readMachineId(true);
+      if (read.machineId !== null) {
+        this._hwidState = { hwid: hwidFromMachineId(this.appId, read.machineId), source: "machine-id", read: "late" };
+      } else {
+        this._hwidState = this._legacyHwid(read);
+        console.warn(`AuthForge: could not read the OS machine id (${read.reason}); using the legacy fingerprint as the HWID`);
+      }
+    }
+    return this._hwidState;
   }
 
   _safeMacAddress() {

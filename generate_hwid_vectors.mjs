@@ -10,6 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   hwidFromMachineId,
+  hwidReportFields,
+  hwidReportWords,
   normalizeMachineId,
   parseIoregPlatformUuid,
   parseRegQueryMachineGuid,
@@ -51,9 +53,64 @@ function regQueryCase(name, output) {
   return { name, output, expect: parseRegQueryMachineGuid(output) };
 }
 
+/**
+ * One client, from construction to the first use of its HWID. `construction`
+ * and `late` are what the read of the machine id gave: `{ result: "id",
+ * attempt }` or `{ result: <a fallbackReasons word> }`; `null` means that
+ * read must not happen. `address` says whether the legacy fingerprint has a
+ * network address. `expect` is the settled state, with how many fallback
+ * warnings were written, and `fields` what a validation, a renewal and an
+ * offline activation add to their request body.
+ */
+function reportCase(name, { override = false, construction = null, late = null, address = null }, expect) {
+  const state = { source: expect.source, read: expect.read, reason: expect.reason, address: expect.address };
+  return { name, override, construction, late, address, expect, fields: hwidReportFields(state) };
+}
+
+const readOk = (attempt = 1) => ({ result: "id", attempt });
+const readFailed = (reason) => ({ result: reason });
+
+function buildReport() {
+  const cases = [
+    reportCase("override_reads_nothing", { override: true }, { source: "override", warnings: 0 }),
+    reportCase("first_read", { construction: readOk(1) }, { source: "machine-id", read: "first", warnings: 0 }),
+    reportCase("retry_at_construction", { construction: readOk(2) }, { source: "machine-id", read: "retry", warnings: 0 }),
+    reportCase("late_read_after_timeout", { construction: readFailed("timeout"), late: readOk(1) }, { source: "machine-id", read: "late", warnings: 0 }),
+    reportCase("late_read_after_missing_file", { construction: readFailed("no-file"), late: readOk(1) }, { source: "machine-id", read: "late", warnings: 0 }),
+    reportCase(
+      "fallback_reports_the_late_reason",
+      { construction: readFailed("timeout"), late: readFailed("failed"), address: "found" },
+      { source: "legacy", reason: "failed", address: "found", warnings: 1 },
+    ),
+    reportCase(
+      "fallback_without_a_network_address",
+      { construction: readFailed("no-file"), late: readFailed("no-file"), address: "none" },
+      { source: "legacy", reason: "no-file", address: "none", warnings: 1 },
+    ),
+  ];
+  for (const reason of hwidReportWords.fallbackReasons) {
+    cases.push(
+      reportCase(
+        `fallback_${reason.replaceAll("-", "_")}`,
+        { construction: readFailed(reason), late: readFailed(reason), address: "found" },
+        { source: "legacy", reason, address: "found", warnings: 1 },
+      ),
+    );
+  }
+  return {
+    fields: ["hwidSource", "hwidRead", "hwidFallbackReason", "hwidFallbackAddress"],
+    paths: ["/auth/validate", "/auth/renew", "/auth/offline/activate"],
+    sources: [...hwidReportWords.sources],
+    reads: [...hwidReportWords.reads],
+    fallbackReasons: [...hwidReportWords.fallbackReasons],
+    fallbackAddresses: [...hwidReportWords.fallbackAddresses],
+    cases,
+  };
+}
+
 function build() {
   return {
-    version: 2,
+    version: 3,
     prefix: "authforge-hwid-v2|",
     hwid: [
       hwidCase("macos_platform_uuid", "test-app", normalizeMachineId(MAC_UUID)),
@@ -94,6 +151,7 @@ function build() {
       regQueryCase("error_output", "ERROR: The system was unable to find the specified registry key or value.\r\n"),
       regQueryCase("empty", ""),
     ],
+    report: buildReport(),
   };
 }
 

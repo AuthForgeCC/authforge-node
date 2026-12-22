@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import dns from "node:dns";
 import test from "node:test";
-import { createPrivateKey, generateKeyPairSync, sign as signEd25519 } from "node:crypto";
+import { createHash, createPrivateKey, generateKeyPairSync, sign as signEd25519 } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -15,6 +15,8 @@ import {
   definitiveErrorCodes,
   formatActivationRequest,
   hwidFromMachineId,
+  hwidReportFields,
+  hwidReportWords,
   isTransientError,
   knownServerErrors,
   normalizeMachineId,
@@ -1197,9 +1199,9 @@ function sessionSigner() {
 }
 
 /** A client on fake clocks (wall starts at CLOCK_START), no timer, no retry waits. */
-function clockClient(apiBaseUrl, publicKey, overrides = {}) {
+function clockClient(apiBaseUrl, publicKey, { Client = AuthForgeClient, ...overrides } = {}) {
   const failures = [];
-  const client = new AuthForgeClient({
+  const client = new Client({
     appId: "clock-app",
     appSecret: "clock-secret",
     publicKey,
@@ -1251,6 +1253,7 @@ test("a check-in answered session_expired renews the session: new token, both va
         "appId",
         "appSecret",
         "hwid",
+        "hwidSource",
         "licenseKey",
         "nonce",
         "sessionToken",
@@ -2649,7 +2652,7 @@ test("a client without appSecret logs in from a file; an online login then sends
   assert.equal(client.getLastFailure().code, "invalid_key");
   assert.equal(posts.length, 1);
   assert.equal(posts[0][0], "/auth/validate");
-  assert.deepEqual(Object.keys(posts[0][1]).sort(), ["appId", "hwid", "licenseKey", "nonce"]);
+  assert.deepEqual(Object.keys(posts[0][1]).sort(), ["appId", "hwid", "hwidSource", "licenseKey", "nonce"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -3021,7 +3024,7 @@ test("self-serve activation without an app secret sends the request without the 
         assert.equal(requests.length, 3);
         for (const request of requests) {
           assert.equal(request.path, vectors.request.path);
-          assert.deepEqual(Object.keys(request.body).sort(), ["appId", "hwid", "licenseKey", "nonce"]);
+          assert.deepEqual(Object.keys(request.body).sort(), ["appId", "hwid", "hwidSource", "licenseKey", "nonce"]);
           assert.equal(request.body.licenseKey, vectors.config.licenseKey);
           assert.equal(request.body.hwid, vectors.config.hwid);
         }
@@ -3196,7 +3199,7 @@ test("self-serve activation codes are known and fatal", () => {
 
 test("HWID v2 helpers match hwid_vectors.json", async () => {
   const vectors = JSON.parse(await readFile(path.join(here, "hwid_vectors.json"), "utf8"));
-  assert.equal(vectors.version, 2);
+  assert.equal(vectors.version, 3);
   for (const c of vectors.hwid) {
     assert.equal(hwidFromMachineId(c.appId, c.machineId), c.hwid, c.name);
   }
@@ -3222,16 +3225,16 @@ const REG_OUTPUT = `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\
 const IOREG_OUTPUT = `+-o J314sAP  <class IOPlatformExpertDevice>\n    {\n      "IOPlatformUUID" = "${MACHINE_GUID}"\n    }\n`;
 const commandAnswer = (stdout) => ({ error: null, status: 0, signal: null, stdout });
 const commandError = (code) => ({ error: Object.assign(new Error(`spawnSync ${code}`), { code }), status: null, signal: code === "ETIMEDOUT" ? "SIGTERM" : null, stdout: "" });
+const commandExit = (status) => ({ error: null, status, signal: null, stdout: "" });
+const REG_NO_GUID = "ERROR: The system was unable to find the specified registry key or value.\r\n";
 
 /**
- * A client on a pretend machine: the platform, the machine id files and the
- * answers of each machine id command run, in order. Records what it read
- * and ran, and the warnings written at construction.
+ * A client class on a pretend machine: the platform, the machine id files
+ * (an object, which a test may change later) and the answers of each
+ * machine id command run, in order. `calls` records what it read and ran.
  */
-function fakeMachineClient(t, { platform, files = {}, commands = [], regExe = "C:\\Windows\\System32\\reg.exe", hwidOverride } = {}) {
-  const calls = [];
-  const warn = t.mock.method(console, "warn", () => {});
-  class FakeMachineClient extends AuthForgeClient {
+function fakeMachineClass({ platform, files = {}, commands = [], regExe = "C:\\Windows\\System32\\reg.exe", mac = "aa:bb:cc:dd:ee:ff", calls = [] } = {}) {
+  return class FakeMachineClient extends AuthForgeClient {
     _machineIdPlatform() {
       return platform;
     }
@@ -3243,6 +3246,9 @@ function fakeMachineClient(t, { platform, files = {}, commands = [], regExe = "C
       throw Object.assign(new Error(`ENOENT: no such file or directory, open '${file}'`), { code: "ENOENT" });
     }
     _regExePath() {
+      if (regExe instanceof Error) {
+        throw regExe;
+      }
       return regExe;
     }
     _runMachineIdCommand(file, args, timeoutMs) {
@@ -3250,73 +3256,175 @@ function fakeMachineClient(t, { platform, files = {}, commands = [], regExe = "C
       assert.ok(commands.length > 0, "an unexpected command run");
       return commands.shift();
     }
+    _safeMacAddress() {
+      calls.push(["mac"]);
+      return mac;
+    }
+  };
+}
+
+/**
+ * A client on a pretend machine (see fakeMachineClass). `warnings` holds what
+ * console.warn received from construction until the next fakeMachineClient
+ * call of the same test, or the end of the test.
+ */
+const warnSinks = new WeakMap();
+function fakeMachineClient(t, { hwidOverride, ...machine } = {}) {
+  let sink = warnSinks.get(t);
+  if (!sink) {
+    sink = { warnings: [] };
+    t.mock.method(console, "warn", (message) => sink.warnings.push(message));
+    warnSinks.set(t, sink);
   }
-  const client = new FakeMachineClient({ appId: "hwid-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride });
-  const warnings = warn.mock.calls.map((call) => call.arguments[0]);
-  warn.mock.restore();
-  return { client, calls, warnings, leftover: commands };
+  const warnings = [];
+  sink.warnings = warnings;
+  const calls = [];
+  const Client = fakeMachineClass({ ...machine, calls });
+  const client = new Client({ appId: "hwid-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hwidOverride });
+  return { client, calls, warnings, leftover: machine.commands ?? [] };
 }
 
 const REG = "C:\\Windows\\System32\\reg.exe";
 const machineIdHwid = hwidFromMachineId("hwid-app", MACHINE_GUID.toLowerCase());
 const fallbackWarning = (reason) => `AuthForge: could not read the OS machine id (${reason}); using the legacy fingerprint as the HWID`;
+const withoutMac = (calls) => calls.filter(([kind]) => kind !== "mac");
 
 test("Windows: the HWID comes from MachineGuid through reg.exe, with no warning", (t) => {
   const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", commands: [commandAnswer(REG_OUTPUT)] });
+  assert.deepEqual(calls, [["run", REG, 2000]]);
   assert.equal(client.getHwidSource(), "machine-id");
   assert.equal(client.getHwid(), machineIdHwid);
+  assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "first" });
+  // Nothing more is read once the HWID is settled, and no fingerprint is taken.
   assert.deepEqual(calls, [["run", REG, 2000]]);
   assert.deepEqual(warnings, []);
 });
 
-for (const first of ["ETIMEDOUT", "ENOENT", "EACCES"]) {
-  test(`a machine id command that fails with ${first} is run once more with 5 s before any fallback`, (t) => {
+for (const [label, first] of [
+  ["fails with ETIMEDOUT", commandError("ETIMEDOUT")],
+  ["fails with ENOENT", commandError("ENOENT")],
+  ["fails with EACCES", commandError("EACCES")],
+  ["exits with status 1", commandExit(1)],
+  ["is killed by a signal", { error: null, status: null, signal: "SIGKILL", stdout: "" }],
+]) {
+  test(`a machine id command that ${label} is run once more with 5 s before any fallback`, (t) => {
     const { client, calls, warnings } = fakeMachineClient(t, {
       platform: "win32",
-      commands: [commandError(first), commandAnswer(REG_OUTPUT)],
+      commands: [first, commandAnswer(REG_OUTPUT)],
     });
+    assert.deepEqual(calls, [["run", REG, 2000], ["run", REG, 5000]]);
     assert.equal(client.getHwidSource(), "machine-id");
     assert.equal(client.getHwid(), machineIdHwid);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "retry" });
     assert.deepEqual(calls, [["run", REG, 2000], ["run", REG, 5000]]);
     assert.deepEqual(warnings, []);
   });
 }
 
-for (const [label, commands, reason, runs] of [
-  ["times out twice", [commandError("ETIMEDOUT"), commandError("ETIMEDOUT")], "reg.exe did not answer within 5 s", 2],
-  ["cannot start twice", [commandError("EACCES"), commandError("EACCES")], "reg.exe could not start (EACCES)", 2],
-  ["exits with an error (not retried)", [{ error: null, status: 1, signal: null, stdout: "" }], "reg.exe exited with status 1", 1],
-  ["prints no MachineGuid (not retried)", [commandAnswer("ERROR: The system was unable to find the specified registry key or value.\r\n")], "reg.exe printed no usable machine id", 1],
+test("a machine id that cannot be read at construction is read once more at the first use of the HWID", (t) => {
+  for (const use of [
+    (client) => client.getHwid(),
+    (client) => client.getHwidSource(),
+    (client) => client.createActivationRequest(),
+    (client) => client.verifyLicenseFile("-----BEGIN AUTHFORGE LICENSE-----\nnot a file\n"),
+    (client) => client._hwidReportFields(),
+  ]) {
+    const { client, calls, warnings, leftover } = fakeMachineClient(t, {
+      platform: "win32",
+      commands: [commandError("ETIMEDOUT"), commandError("ETIMEDOUT"), commandAnswer(REG_OUTPUT)],
+    });
+    // Construction: the two runs of 3.2.0, then nothing: no warning, and no
+    // fallback fingerprint is taken.
+    assert.deepEqual(calls, [["run", REG, 2000], ["run", REG, 5000]]);
+    assert.deepEqual(warnings, []);
+    use(client);
+    // The late read is one run with the longer deadline.
+    assert.deepEqual(calls, [["run", REG, 2000], ["run", REG, 5000], ["run", REG, 5000]]);
+    assert.deepEqual(leftover, []);
+    assert.equal(client.getHwidSource(), "machine-id");
+    assert.equal(client.getHwid(), machineIdHwid);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "late" });
+    assert.equal(calls.length, 3, "a settled HWID is never read again");
+    assert.deepEqual(warnings, []);
+  }
+});
+
+for (const [label, commands, reason, code, runs] of [
+  ["times out every time", [commandError("ETIMEDOUT"), commandError("ETIMEDOUT"), commandError("ETIMEDOUT")], "reg.exe did not answer within 5 s", "timeout", 3],
+  ["cannot start", [commandError("EACCES"), commandError("EACCES"), commandError("EACCES")], "reg.exe could not start (EACCES)", "not-started", 3],
+  ["exits with an error every time", [commandExit(1), commandExit(1), commandExit(1)], "reg.exe exited with status 1", "failed", 3],
+  ["prints no MachineGuid (not run again at construction)", [commandAnswer(REG_NO_GUID), commandAnswer(REG_NO_GUID)], "reg.exe printed no usable machine id", "no-id", 2],
+  ["fails in one way at construction and in another at the first use", [commandError("ETIMEDOUT"), commandError("ETIMEDOUT"), commandExit(1)], "reg.exe exited with status 1", "failed", 3],
 ]) {
-  test(`Windows: when reg.exe ${label}, the HWID is the legacy fingerprint and a warning names the reason`, (t) => {
-    const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", commands });
+  test(`Windows: when reg.exe ${label}, the HWID is the legacy fingerprint and one warning at the first use names the reason`, (t) => {
+    const { client, calls, warnings, leftover } = fakeMachineClient(t, { platform: "win32", commands });
+    assert.equal(calls.length, runs - 1);
+    assert.deepEqual(warnings, [], "nothing is written at construction");
     assert.equal(client.getHwidSource(), "legacy");
+    assert.deepEqual(leftover, []);
+    assert.deepEqual(calls.at(-2), ["run", REG, 5000], "the late read has the longer deadline");
     assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", `legacy:${client._legacyFingerprint()}`));
-    assert.equal(calls.length, runs);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: code, hwidFallbackAddress: "found" });
+    assert.equal(client.getHwid(), client.getHwid());
+    assert.equal(withoutMac(calls).length, runs, "a settled HWID is never read again");
     assert.deepEqual(warnings, [fallbackWarning(reason)]);
   });
 }
 
-test("Windows: without reg.exe nothing is run and the warning says reg.exe was not found", (t) => {
-  const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", regExe: null });
-  assert.equal(client.getHwidSource(), "legacy");
-  assert.deepEqual(calls, []);
+test("the legacy fingerprint is the one 3.2.0 computed: the same inputs in the same order", (t) => {
+  const { client } = fakeMachineClient(t, { platform: "freebsd", mac: "01:23:45:67:89:ab" });
+  const material = `mac:01:23:45:67:89:ab|cpu:${client._safeCpuInfo()}|host:${client._safeHostname()}`;
+  const legacy = createHash("sha256").update(material, "utf8").digest("hex");
+  assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", `legacy:${legacy}`));
+});
+
+test("a fallback without a network address says so in the report", (t) => {
+  const { client, warnings } = fakeMachineClient(t, { platform: "win32", regExe: null, mac: "unavailable" });
+  assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "no-source", hwidFallbackAddress: "none" });
   assert.deepEqual(warnings, [fallbackWarning("reg.exe not found")]);
 });
 
-test("macOS: ioreg by absolute path, with the same retry before any fallback", (t) => {
-  const { client, calls, warnings } = fakeMachineClient(t, {
-    platform: "darwin",
-    commands: [commandError("ETIMEDOUT"), commandAnswer(IOREG_OUTPUT)],
-  });
-  assert.equal(client.getHwidSource(), "machine-id");
-  assert.equal(client.getHwid(), machineIdHwid);
-  assert.deepEqual(calls, [["run", "/usr/sbin/ioreg", 2000], ["run", "/usr/sbin/ioreg", 5000]]);
+test("Windows: without reg.exe nothing is run and the warning says reg.exe was not found", (t) => {
+  const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", regExe: null });
   assert.deepEqual(warnings, []);
+  assert.equal(client.getHwidSource(), "legacy");
+  assert.deepEqual(withoutMac(calls), []);
+  assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "no-source", hwidFallbackAddress: "found" });
+  assert.deepEqual(warnings, [fallbackWarning("reg.exe not found")]);
 });
 
-test("Linux: /etc/machine-id, then /var/lib/dbus/machine-id; with neither, the warning names both", (t) => {
+test("an unexpected error while reading the machine id is a fallback with the reason 'error'", (t) => {
+  const { client, warnings } = fakeMachineClient(t, { platform: "win32", regExe: new Error("boom") });
+  assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "error", hwidFallbackAddress: "found" });
+  assert.deepEqual(warnings, [fallbackWarning("unexpected error: boom")]);
+});
+
+test("macOS: ioreg by absolute path, with the same retry before any fallback and the same late read", (t) => {
+  {
+    const { client, calls, warnings } = fakeMachineClient(t, {
+      platform: "darwin",
+      commands: [commandError("ETIMEDOUT"), commandAnswer(IOREG_OUTPUT)],
+    });
+    assert.equal(client.getHwidSource(), "machine-id");
+    assert.equal(client.getHwid(), machineIdHwid);
+    assert.deepEqual(calls, [["run", "/usr/sbin/ioreg", 2000], ["run", "/usr/sbin/ioreg", 5000]]);
+    assert.deepEqual(warnings, []);
+  }
+  {
+    const { client, calls, warnings } = fakeMachineClient(t, {
+      platform: "darwin",
+      commands: [commandExit(1), commandError("ETIMEDOUT"), commandAnswer(IOREG_OUTPUT)],
+    });
+    assert.equal(client.getHwid(), machineIdHwid);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "late" });
+    assert.deepEqual(calls, [["run", "/usr/sbin/ioreg", 2000], ["run", "/usr/sbin/ioreg", 5000], ["run", "/usr/sbin/ioreg", 5000]]);
+    assert.deepEqual(warnings, []);
+  }
+});
+
+test("Linux: /etc/machine-id, then /var/lib/dbus/machine-id; with neither, the files are read again at the first use", (t) => {
   const machineId = "0123456789abcdef0123456789abcdef";
+  const both = [["read", "/etc/machine-id"], ["read", "/var/lib/dbus/machine-id"]];
   {
     const { client, calls, warnings } = fakeMachineClient(t, {
       platform: "linux",
@@ -3324,30 +3432,159 @@ test("Linux: /etc/machine-id, then /var/lib/dbus/machine-id; with neither, the w
     });
     assert.equal(client.getHwidSource(), "machine-id");
     assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", machineId));
-    assert.deepEqual(calls, [["read", "/etc/machine-id"], ["read", "/var/lib/dbus/machine-id"]]);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "first" });
+    assert.deepEqual(calls, both);
     assert.deepEqual(warnings, []);
   }
   {
-    const { client, warnings } = fakeMachineClient(t, { platform: "linux", files: { "/etc/machine-id": "\n" } });
+    const { client, calls, warnings } = fakeMachineClient(t, { platform: "linux", files: { "/etc/machine-id": "\n" } });
+    assert.deepEqual(calls, both);
+    assert.deepEqual(warnings, []);
     assert.equal(client.getHwidSource(), "legacy");
+    assert.deepEqual(withoutMac(calls), [...both, ...both]);
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "bad-file", hwidFallbackAddress: "found" });
     assert.deepEqual(warnings, [
       fallbackWarning("/etc/machine-id: not a machine id; /var/lib/dbus/machine-id: missing"),
     ]);
+  }
+  {
+    const { client, warnings } = fakeMachineClient(t, { platform: "linux" });
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "no-file", hwidFallbackAddress: "found" });
+    assert.deepEqual(warnings, [fallbackWarning("/etc/machine-id: missing; /var/lib/dbus/machine-id: missing")]);
+  }
+  {
+    // The file is written between construction and the first use (a first
+    // boot, a container whose init writes it): the late read finds it.
+    const files = {};
+    const { client, calls, warnings } = fakeMachineClient(t, { platform: "linux", files });
+    files["/etc/machine-id"] = `${machineId}\n`;
+    assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", machineId));
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "machine-id", hwidRead: "late" });
+    assert.deepEqual(calls, [...both, ["read", "/etc/machine-id"]]);
+    assert.deepEqual(warnings, []);
   }
 });
 
 test("a platform without a machine id source falls back with a warning; an override reads nothing", (t) => {
   {
     const { client, warnings } = fakeMachineClient(t, { platform: "freebsd" });
+    assert.deepEqual(warnings, []);
     assert.equal(client.getHwidSource(), "legacy");
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "no-source", hwidFallbackAddress: "found" });
     assert.deepEqual(warnings, [fallbackWarning("no machine id source on freebsd")]);
   }
   {
     const { client, calls, warnings } = fakeMachineClient(t, { platform: "win32", hwidOverride: "seat-7" });
     assert.equal(client.getHwidSource(), "override");
     assert.equal(client.getHwid(), "seat-7");
+    assert.deepEqual(client._hwidReportFields(), { hwidSource: "override" });
     assert.deepEqual(calls, []);
     assert.deepEqual(warnings, []);
+  }
+});
+
+// What a pretend machine must do for a read of the machine id to end the way
+// a case of hwid_vectors.json says: the platform, and for a command the runs
+// of one read at construction (which retries a failure) and of the late read.
+const REPORT_READS = {
+  id: { platform: "win32", construction: (attempt) => [...(attempt === 2 ? [commandError("ETIMEDOUT")] : []), commandAnswer(REG_OUTPUT)], late: () => [commandAnswer(REG_OUTPUT)] },
+  timeout: { platform: "win32", construction: () => [commandError("ETIMEDOUT"), commandError("ETIMEDOUT")], late: () => [commandError("ETIMEDOUT")] },
+  "not-started": { platform: "win32", construction: () => [commandError("ENOENT"), commandError("ENOENT")], late: () => [commandError("ENOENT")] },
+  failed: { platform: "win32", construction: () => [commandExit(1), commandExit(1)], late: () => [commandExit(1)] },
+  "no-id": { platform: "win32", construction: () => [commandAnswer(REG_NO_GUID)], late: () => [commandAnswer(REG_NO_GUID)] },
+  error: { platform: "win32", regExe: new Error("boom") },
+  "no-source": { platform: "freebsd" },
+  "no-file": { platform: "linux", files: {} },
+  "bad-file": { platform: "linux", files: { "/etc/machine-id": "uninitialized\n" } },
+};
+
+test("the HWID report matches hwid_vectors.json: the word lists, and every case from construction to the first use", async (t) => {
+  const { report } = JSON.parse(await readFile(path.join(here, "hwid_vectors.json"), "utf8"));
+  assert.deepEqual(report.sources, hwidReportWords.sources);
+  assert.deepEqual(report.reads, hwidReportWords.reads);
+  assert.deepEqual(report.fallbackReasons, hwidReportWords.fallbackReasons);
+  assert.deepEqual(report.fallbackAddresses, hwidReportWords.fallbackAddresses);
+  const reasonsSeen = new Set();
+  for (const c of report.cases) {
+    const { source, read, reason, address, warnings: wantWarnings } = c.expect;
+    assert.deepEqual(hwidReportFields({ source, read, reason, address }), c.fields, c.name);
+    for (const key of Object.keys(c.fields)) {
+      assert.ok(report.fields.includes(key), `${c.name}: ${key}`);
+    }
+    // Node has no registry API read: reg.exe gives the id, so "registry"
+    // is a word of the other SDKs.
+    if ([c.construction?.result, c.late?.result].includes("registry")) {
+      continue;
+    }
+    let machine = { platform: "win32" };
+    if (!c.override) {
+      const first = REPORT_READS[c.construction.result];
+      const second = REPORT_READS[c.late?.result ?? c.construction.result];
+      // A file that appears before the first use.
+      const lateId = c.late?.result === "id" && first.platform === "linux";
+      assert.ok(lateId || c.late === null || first.platform === second.platform, `${c.name}: one machine`);
+      machine = {
+        platform: first.platform,
+        regExe: first.regExe ?? second.regExe,
+        files: { ...first.files },
+        commands: [...(first.construction?.(c.construction.attempt) ?? []), ...(c.late && !lateId ? (second.late?.() ?? []) : [])],
+        mac: c.address === "none" ? "unavailable" : "aa:bb:cc:dd:ee:ff",
+      };
+      if (machine.regExe === undefined) {
+        delete machine.regExe;
+      }
+      const { client, warnings, leftover } = fakeMachineClient(t, machine);
+      assert.deepEqual(warnings, [], `${c.name}: nothing is written at construction`);
+      if (lateId) {
+        machine.files["/etc/machine-id"] = "0123456789abcdef0123456789abcdef\n";
+      }
+      assert.deepEqual(client._hwidReportFields(), c.fields, c.name);
+      assert.equal(client.getHwidSource(), source, c.name);
+      assert.deepEqual(leftover, [], `${c.name}: every run happened`);
+      assert.equal(warnings.length, wantWarnings, c.name);
+      if (reason) {
+        reasonsSeen.add(reason);
+      }
+      continue;
+    }
+    const { client, calls, warnings } = fakeMachineClient(t, { ...machine, hwidOverride: "seat-7" });
+    assert.deepEqual(client._hwidReportFields(), c.fields, c.name);
+    assert.deepEqual(calls, [], c.name);
+    assert.equal(warnings.length, wantWarnings, c.name);
+  }
+  assert.deepEqual([...reasonsSeen].sort(), report.fallbackReasons.filter((r) => r !== "registry").sort());
+});
+
+test("hwidReportFields refuses a word outside the fixed lists", () => {
+  assert.throws(() => hwidReportFields({ source: "guess" }), /source is not a word/);
+  assert.throws(() => hwidReportFields({ source: "machine-id", read: "second" }), /read is not a word/);
+  assert.throws(() => hwidReportFields({ source: "legacy", reason: "C:\\Users\\name", address: "found" }), /reason is not a word/);
+  assert.throws(() => hwidReportFields({ source: "legacy", reason: "timeout", address: "aa:bb:cc:dd:ee:ff" }), /address is not a word/);
+  assert.throws(() => hwidReportFields(undefined), /source is not a word/);
+});
+
+test("the HWID report goes with login, validateLicense, a renewal and activateOffline, and never with a check-in or a self-ban", async (t) => {
+  for (const [machine, fields] of [
+    [{ platform: "win32", commands: [commandAnswer(REG_OUTPUT)] }, { hwidSource: "machine-id", hwidRead: "first" }],
+    [{ platform: "win32", commands: [commandError("ETIMEDOUT"), commandExit(1), commandAnswer(REG_OUTPUT)] }, { hwidSource: "machine-id", hwidRead: "late" }],
+    [{ platform: "linux", mac: "unavailable" }, { hwidSource: "legacy", hwidFallbackReason: "no-file", hwidFallbackAddress: "none" }],
+  ]) {
+    const warn = t.mock.method(console, "warn", () => {});
+    const bodies = await runTheFourCalls({ Client: fakeMachineClass(machine), hwidOverride: null, appVersion: "1.2.3" });
+    warn.mock.restore();
+    const [login, validate, heartbeat, renew, selfBan, activate] = bodies;
+    const reportOf = (body) => Object.fromEntries(Object.entries(body).filter(([key]) => key.startsWith("hwid") && key !== "hwid"));
+    for (const body of [login, validate, renew, activate]) {
+      assert.deepEqual(reportOf(body), fields);
+      // After every field 3.2.0 sent.
+      assert.deepEqual(Object.keys(body).slice(-Object.keys(fields).length), Object.keys(fields));
+      assert.equal(body.hwid, login.hwid, "one client, one HWID");
+    }
+    for (const body of [heartbeat, selfBan]) {
+      assert.deepEqual(reportOf(body), {});
+    }
+    assert.equal(heartbeat.hwid, login.hwid);
+    assert.equal(selfBan.hwid, login.hwid);
   }
 });
 
@@ -4284,7 +4521,7 @@ for (const [label, appSecret] of [
     for (const body of [login, validate, heartbeat, renew, selfBan, activate]) {
       assert.ok(!Object.hasOwn(body, "appSecret"), JSON.stringify(Object.keys(body)));
     }
-    const keyOnly = ["appId", "hwid", "licenseKey", "nonce"];
+    const keyOnly = ["appId", "hwid", "hwidSource", "licenseKey", "nonce"];
     assert.deepEqual(Object.keys(login).sort(), keyOnly);
     assert.deepEqual(Object.keys(validate).sort(), keyOnly);
     assert.deepEqual(Object.keys(renew).sort(), [...keyOnly, "sessionToken"]);
@@ -4312,7 +4549,7 @@ test("a client with an app secret sends it on login, validateLicense, renewal, s
     assert.equal(body.appSecret, "clock-secret");
   }
   assert.ok(!Object.hasOwn(heartbeat, "appSecret"), "a check-in never carried the secret");
-  const withSecret = ["appId", "appSecret", "hwid", "licenseKey", "nonce"];
+  const withSecret = ["appId", "appSecret", "hwid", "hwidSource", "licenseKey", "nonce"];
   assert.deepEqual(Object.keys(login).sort(), withSecret);
   assert.deepEqual(Object.keys(validate).sort(), withSecret);
   assert.deepEqual(Object.keys(renew).sort(), [...withSecret, "sessionToken"]);
@@ -4329,10 +4566,11 @@ for (const ttlSeconds of [null, 7200]) {
     for (const body of [login, validate, renew]) {
       // A renewal also shows the session it renews.
       const own = body === renew ? ["sessionToken"] : [];
-      assert.deepEqual(Object.keys(body), [...base, ...own, ...(ttlSeconds ? ["ttlSeconds"] : []), "appVersion"]);
+      // The HWID report comes last, after appVersion.
+      assert.deepEqual(Object.keys(body), [...base, ...own, ...(ttlSeconds ? ["ttlSeconds"] : []), "appVersion", "hwidSource"]);
       assert.equal(body.appVersion, "2.4.1-beta.2+build.7");
     }
-    assert.deepEqual(Object.keys(activate), [...base, "appVersion"]);
+    assert.deepEqual(Object.keys(activate), [...base, "appVersion", "hwidSource"]);
     assert.equal(activate.appVersion, "2.4.1-beta.2+build.7");
     // A check-in and a self-ban do not carry it.
     assert.deepEqual(Object.keys(heartbeat).sort(), ["appId", "hwid", "nonce", "sessionToken"]);
@@ -4969,6 +5207,7 @@ for (const scenario of scenarioVectors.scenarios) {
     client._sleep = async () => {};
     client._startHeartbeatOnce = () => {};
     let scenarioHwid = null;
+    let scenarioHwidSource = null;
     try {
       for (const [index, step] of scenario.steps.entries()) {
         const where = `${scenario.name}, step ${index + 1} (${step.name})`;
@@ -5004,10 +5243,14 @@ for (const scenario of scenarioVectors.scenarios) {
           assert.ok(got.body && typeof got.body === "object", `${at}: JSON body`);
           scenarioHwid ??= server.state.requests[0].body.hwid;
           const earlierNonces = new Set(server.state.requests.slice(0, firstRequest + i).map((r) => r.body?.nonce));
+          scenarioHwidSource ??= server.state.requests[0].body.hwidSource;
           for (const [key, value] of Object.entries(want.fields)) {
             assert.ok(Object.hasOwn(got.body, key), `${at}: ${key} is missing`);
             const actual = got.body[key];
-            if (value === "$appId") assert.equal(actual, app.appId, `${at}: ${key}`);
+            if (value === "$hwidSource") {
+              assert.ok(hwidReportWords.sources.includes(actual), `${at}: ${key}`);
+              assert.equal(actual, scenarioHwidSource, `${at}: ${key}`);
+            } else if (value === "$appId") assert.equal(actual, app.appId, `${at}: ${key}`);
             else if (value === "$appSecret") assert.equal(actual, app.appSecret, `${at}: ${key}`);
             else if (value === "$licenseKey") assert.equal(actual, app.licenseKey, `${at}: ${key}`);
             else if (value === "$hwid") assert.equal(actual, scenarioHwid, `${at}: ${key}`);

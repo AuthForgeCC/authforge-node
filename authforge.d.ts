@@ -361,6 +361,46 @@ export declare function parseIoregPlatformUuid(output: string): string | null;
 /** `MachineGuid` from `reg.exe query ... /v MachineGuid` output, or `null`. */
 export declare function parseRegQueryMachineGuid(output: string): string | null;
 
+/** Which read gave the OS machine id: the first, the retry at construction, or the one at the first use of the HWID. */
+export type HwidRead = "first" | "retry" | "late";
+/** Why the machine id could not be read, as a request reports it. */
+export type HwidFallbackReason =
+  | "no-source"
+  | "no-file"
+  | "bad-file"
+  | "not-started"
+  | "timeout"
+  | "failed"
+  | "no-id"
+  | "registry"
+  | "error";
+/** Whether the legacy fingerprint has a network address. */
+export type HwidFallbackAddress = "found" | "none";
+/** The fixed words of the HWID report (see `hwidReportFields`). */
+export declare const hwidReportWords: {
+  readonly sources: readonly HwidSource[];
+  readonly reads: readonly HwidRead[];
+  readonly fallbackReasons: readonly HwidFallbackReason[];
+  readonly fallbackAddresses: readonly HwidFallbackAddress[];
+};
+/**
+ * The fields a validation, a renewal and an offline activation add to their
+ * request body to say where the HWID came from. AuthForge records them in
+ * the auth log and decides nothing from them. Throws for a word outside the
+ * fixed lists.
+ */
+export declare function hwidReportFields(state: {
+  source: HwidSource;
+  read?: HwidRead;
+  reason?: HwidFallbackReason;
+  address?: HwidFallbackAddress;
+}): {
+  hwidSource: HwidSource;
+  hwidRead?: HwidRead;
+  hwidFallbackReason?: HwidFallbackReason;
+  hwidFallbackAddress?: HwidFallbackAddress;
+};
+
 /**
  * Verify a `.authforge` file locally (no network). Check order:
  * bad_armor -> bad_signature -> unsupported_version -> malformed_payload ->
@@ -533,13 +573,18 @@ export declare class AuthForgeClient {
   verifyLicenseFile(pathOrText: string, options?: { now?: Date | number }): VerifyLicenseFileResult;
   /** Offline file the client authenticated with, or `null`. */
   getOfflineLicense(): OfflineLicenseSummary | null;
-  /** HWID sent to AuthForge (or `hwidOverride`). Share it with the operator to get a bound file. */
+  /**
+   * HWID sent to AuthForge (or `hwidOverride`). Share it with the operator to get a bound file.
+   * When the OS machine id could not be read at construction, the first call
+   * that needs the HWID (this one included) reads it once more, which can
+   * take up to 5 s, before the SDK falls back to the legacy fingerprint.
+   */
   getHwid(): string;
   /**
    * Where the HWID comes from: `"machine-id"` (the OS machine id),
    * `"legacy"` (the pre-2.0 fingerprint, used only when the machine id could
-   * not be read; a warning on stderr at construction named the reason) or
-   * `"override"` (`hwidOverride`).
+   * not be read at construction and again at the first use of the HWID; a
+   * warning on stderr then names the reason) or `"override"` (`hwidOverride`).
    */
   getHwidSource(): HwidSource;
   /**

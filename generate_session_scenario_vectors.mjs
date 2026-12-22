@@ -39,12 +39,16 @@ const VALIDATE_FIELDS = {
   nonce: "$nonce",
 };
 const HEARTBEAT_FIELDS = { appId: "$appId", sessionToken: "$token", hwid: "$hwid", nonce: "$nonce" };
+// What a validation and a renewal say about the HWID they carry (see
+// hwid_vectors.json, "report"). A check-in never carries any of it.
+const HWID_REPORT_FIELDS = ["hwidSource", "hwidRead", "hwidFallbackReason", "hwidFallbackAddress"];
+VALIDATE_FIELDS.hwidSource = "$hwidSource";
 
 const validate = { path: "/auth/validate", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
 // A renewal shows the session it renews, expired or not: after "sign out
 // everywhere" the server renews only for a session issued since then.
 const renew = { path: "/auth/renew", fields: { ...VALIDATE_FIELDS, sessionToken: "$token" }, absent: ["ttlSeconds"] };
-const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [] };
+const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [...HWID_REPORT_FIELDS] };
 
 // The same requests from a client that has no app secret: the field is not
 // in the body at all (not empty, not null).
@@ -56,7 +60,11 @@ const renewWithoutSecret = {
   fields: { ...KEY_ONLY_FIELDS, sessionToken: "$token" },
   absent: ["appSecret", "ttlSeconds"],
 };
-const heartbeatWithoutSecret = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: ["appSecret"] };
+const heartbeatWithoutSecret = {
+  path: "/auth/heartbeat",
+  fields: HEARTBEAT_FIELDS,
+  absent: ["appSecret", ...HWID_REPORT_FIELDS],
+};
 
 // What every SDK says after the code when the server answers
 // app_secret_required: what to change, with the dashboard setting by name.
@@ -613,7 +621,8 @@ const conventions = {
       "$appSecret, $licenseKey: the app values. $hwid: the hwid the SDK sent in the scenario's first request (every " +
       "later $hwid equals it). $nonce: a string of 8 to 128 characters that no earlier request of the scenario " +
       "carried, a dropped one included. $token: the sessionToken of the last success response the server sent before " +
-      "this request.",
+      "this request. $hwidSource: one of machine-id, legacy and override, and the same word in every request of the " +
+      "scenario that carries it.",
     login:
       "On login steps: true when login succeeded, or {error: code} when it failed with that code (taken from the " +
       "returned error, the failure callback or the SDK's last-failure accessor, whichever the SDK uses). When the " +
