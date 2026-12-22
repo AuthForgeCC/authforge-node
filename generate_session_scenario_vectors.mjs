@@ -6,7 +6,8 @@
  * The crypto vectors pin bytes; these pin behaviour: login, a background check
  * in the default mode, a check-in whose response has no variables, a response
  * lost after the server processed the request, the clocks, session renewal
- * (`POST /auth/renew`), and a client that has no app secret. Copy the output
+ * (`POST /auth/renew`), a client that has no app secret, and the refusals the
+ * server signs (the kill switch, "sign out everywhere"). Copy the output
  * unmodified into all six SDK repos in the same change.
  *
  * The fake server signs its answers at run time with the Ed25519 key derived
@@ -40,7 +41,9 @@ const VALIDATE_FIELDS = {
 const HEARTBEAT_FIELDS = { appId: "$appId", sessionToken: "$token", hwid: "$hwid", nonce: "$nonce" };
 
 const validate = { path: "/auth/validate", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
-const renew = { path: "/auth/renew", fields: VALIDATE_FIELDS, absent: ["ttlSeconds", "sessionToken"] };
+// A renewal shows the session it renews, expired or not: after "sign out
+// everywhere" the server renews only for a session issued since then.
+const renew = { path: "/auth/renew", fields: { ...VALIDATE_FIELDS, sessionToken: "$token" }, absent: ["ttlSeconds"] };
 const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [] };
 
 // The same requests from a client that has no app secret: the field is not
@@ -48,7 +51,11 @@ const heartbeat = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: [
 const { appSecret: _appSecret, ...KEY_ONLY_FIELDS } = VALIDATE_FIELDS;
 const WITHOUT_SECRET = ["appSecret", "ttlSeconds", "sessionToken"];
 const validateWithoutSecret = { path: "/auth/validate", fields: KEY_ONLY_FIELDS, absent: WITHOUT_SECRET };
-const renewWithoutSecret = { path: "/auth/renew", fields: KEY_ONLY_FIELDS, absent: WITHOUT_SECRET };
+const renewWithoutSecret = {
+  path: "/auth/renew",
+  fields: { ...KEY_ONLY_FIELDS, sessionToken: "$token" },
+  absent: ["appSecret", "ttlSeconds"],
+};
 const heartbeatWithoutSecret = { path: "/auth/heartbeat", fields: HEARTBEAT_FIELDS, absent: ["appSecret"] };
 
 // What every SDK says after the code when the server answers
@@ -60,6 +67,11 @@ const APP_SECRET_REQUIRED_MESSAGE =
 const success = (lifetimeSeconds, variables = {}) => ({ kind: "success", lifetimeSeconds, ...variables });
 const error = (status, code) => ({ kind: "error", status, error: code });
 const drop = () => ({ kind: "drop" });
+// A refusal the server signed: `code` is the unsigned code beside the payload
+// (the one older SDKs know), `signedError` the code inside it.
+const refusal = (status, code, signedError, extra = {}) => ({ kind: "refusal", status, error: code, signedError, ...extra });
+const KILL_SWITCH_MESSAGE = "This version has been withdrawn. Update from example.com/download.";
+const killSwitch = (extra = {}) => refusal(403, "app_disabled", "kill_switch", { message: KILL_SWITCH_MESSAGE, ...extra });
 const advance = (seconds, overrides = {}) => ({ wall: seconds, monotonic: seconds, server: seconds, ...overrides });
 
 const PRO = { tier: "pro" };
@@ -404,6 +416,147 @@ const scenarios = [
       },
     ],
   },
+  {
+    name: "kill_switch_and_sign_out",
+    description:
+      "Online check-ins with autoRenew. A kill switch answer ends a session only when the server signed it for " +
+      "this request: one whose message was changed after signing, a genuine one for an earlier request, and the " +
+      "code kill_switch with no signed refusal are transient failures and the session goes on. The signed one ends " +
+      "the session with the code kill_switch and the seller's message, and a login while the switch is on fails " +
+      "the same way. A check-in refused with signed_out (sign out everywhere) ends the session and no renewal is " +
+      "tried; the next login works. A renewal refused by the kill switch ends the session.",
+    config: { onlineHeartbeat: true, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "login",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600)],
+        expect: { login: true, requests: [validate], authenticated: true },
+      },
+      {
+        name: "a kill switch answer whose message was changed after signing ends nothing",
+        advance: advance(60),
+        action: "tick",
+        responses: [killSwitch({ forge: "message" })],
+        expect: { requests: [heartbeat], authenticated: true, failures: ["unexpected_response"], killSwitchMessage: null },
+      },
+      {
+        name: "a genuine kill switch answer to an earlier request ends nothing",
+        advance: advance(60),
+        action: "tick",
+        responses: [killSwitch({ forge: "nonce" })],
+        expect: { requests: [heartbeat], authenticated: true, failures: ["unexpected_response"], killSwitchMessage: null },
+      },
+      {
+        name: "the code kill_switch without a signed refusal ends nothing",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(403, "kill_switch")],
+        expect: { requests: [heartbeat], authenticated: true, failures: ["unexpected_response"], killSwitchMessage: null },
+      },
+      {
+        name: "the kill switch, signed for this request, ends the session with the seller's message",
+        advance: advance(60),
+        action: "tick",
+        responses: [killSwitch()],
+        expect: {
+          requests: [heartbeat],
+          authenticated: false,
+          failures: ["kill_switch"],
+          killSwitchMessage: KILL_SWITCH_MESSAGE,
+        },
+      },
+      {
+        name: "a login while the switch is on fails with the code and the message",
+        advance: advance(10),
+        action: "login",
+        responses: [killSwitch()],
+        expect: {
+          login: { error: "kill_switch", message: KILL_SWITCH_MESSAGE },
+          requests: [validate],
+          authenticated: false,
+          killSwitchMessage: KILL_SWITCH_MESSAGE,
+        },
+      },
+      {
+        name: "a login answered with a changed kill switch answer fails as a transient failure",
+        advance: advance(10),
+        action: "login",
+        responses: [killSwitch({ forge: "message" })],
+        expect: {
+          login: { error: "unexpected_response" },
+          requests: [validate],
+          authenticated: false,
+          killSwitchMessage: null,
+        },
+      },
+      {
+        name: "the switch is off again: login",
+        advance: advance(10),
+        action: "login",
+        responses: [success(3600)],
+        expect: { login: true, requests: [validate], authenticated: true },
+      },
+      {
+        name: "sign out everywhere ends the session at its check-in, and no renewal is tried",
+        advance: advance(60),
+        action: "tick",
+        responses: [refusal(401, "session_expired", "signed_out")],
+        expect: { requests: [heartbeat], authenticated: false, failures: ["signed_out"], killSwitchMessage: null },
+      },
+      {
+        name: "a login after the sign-out works",
+        advance: advance(10),
+        action: "login",
+        responses: [success(3600)],
+        expect: { login: true, requests: [validate], authenticated: true },
+      },
+      {
+        name: "a renewal refused by the kill switch, with no message, ends the session",
+        advance: advance(60),
+        action: "tick",
+        responses: [error(401, "session_expired"), refusal(403, "app_disabled", "kill_switch")],
+        expect: { requests: [heartbeat, renew], authenticated: false, failures: ["kill_switch"], killSwitchMessage: null },
+      },
+    ],
+  },
+  {
+    name: "kill_switch_in_the_default_mode",
+    description:
+      "Default (grace) mode with autoRenew: the kill switch lands at the session's refresh check-in. A transient " +
+      "failure of that check-in is not reported in this mode, so a changed kill switch answer is neither reported " +
+      "nor ends the session; the signed one ends it.",
+    config: { onlineHeartbeat: false, heartbeatInterval: 60, autoRenew: true },
+    steps: [
+      {
+        name: "login",
+        advance: advance(0),
+        action: "login",
+        responses: [success(3600)],
+        expect: { login: true, requests: [validate], authenticated: true },
+      },
+      {
+        name: "a changed kill switch answer to the refresh check-in is not reported and ends nothing",
+        advance: advance(2900),
+        action: "tick",
+        responses: [killSwitch({ forge: "message" })],
+        expect: { requests: [heartbeat], authenticated: true, failures: [] },
+      },
+      {
+        name: "the signed kill switch ends the session",
+        advance: advance(60),
+        action: "tick",
+        responses: [killSwitch()],
+        expect: {
+          requests: [heartbeat],
+          authenticated: false,
+          failures: ["kill_switch"],
+          killSwitchMessage: KILL_SWITCH_MESSAGE,
+        },
+      },
+    ],
+  },
 ];
 
 const conventions = {
@@ -440,6 +593,16 @@ const conventions = {
       "responses from 1, followed by '.scenario'. signature: standard base64 of the Ed25519 signature, made with the " +
       "key whose seed is signingSeed, over the UTF-8 bytes of the payload string. keyId: keyId.",
     error: "HTTP <status> with the JSON body {status:'failed', error:<error>}.",
+    refusal:
+      "A refusal the server signed. HTTP <status> with the JSON body {status:'failed', error:<error>, payload, " +
+      "signature, keyId}. payload is standard base64 (with padding) of the JSON of {status:'failed', " +
+      "error:<signedError>, message, appId, licenseKey, hwid, nonce, timestamp, requestId}, in that order. message: " +
+      "the entry's message; the member is left out when the entry has none. appId: app.appId. licenseKey: " +
+      "app.licenseKey. hwid and nonce: the request's. timestamp, requestId, signature and keyId as in a success. " +
+      "When the entry has forge: 'message', sign that payload, then send in its place the payload of the same JSON " +
+      "with the message 'Install the update from attacker.example.', with the signature of the original. When it " +
+      "has forge: 'nonce', the payload's nonce is '0123456789abcdeffedcba9876543210' in place of the request's, " +
+      "and it is signed correctly. A refusal does not count as a success response.",
     drop: "Read the whole request, then close the connection without sending any response.",
   },
   expect: {
@@ -466,15 +629,20 @@ const conventions = {
     failures:
       "On tick and none steps: the codes the failure callback received during the step, in order (the server's " +
       "error code, or the SDK's own code such as session_expired).",
+    killSwitchMessage:
+      "When present: the kill switch message of the failure the step reported, as the SDK exposes it on that " +
+      "failure (the last one the failure callback received; on a login step, the login's failure). null means that " +
+      "failure carries none (null, nil, None or an empty string).",
   },
 };
 
 const output = {
   description:
     "Cross-SDK behavioural scenarios for sessions: login, background checks, check-ins without variables, lost " +
-    "responses, the clocks, renewal, the update window and a client without an app secret. Generated by " +
+    "responses, the clocks, renewal, the update window, a client without an app secret, and the signed refusals " +
+    "of the kill switch and of sign out everywhere. Generated by " +
     "generate_session_scenario_vectors.mjs in the Node SDK; copy unmodified into every SDK repo.",
-  version: 1,
+  version: 2,
   algorithm: "ed25519",
   signingSeed: SEED.toString("base64"),
   publicKey: publicKeyFromSeed(SEED).toString("base64"),

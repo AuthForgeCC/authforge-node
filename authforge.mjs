@@ -50,6 +50,9 @@ const KNOWN_SERVER_ERRORS = new Set([
   "malformed_request",
   "demo_quota_exceeded",
   "system_error",
+  // Only inside a refusal the server signed: see SIGNED_ONLY_ERROR_CODES.
+  "kill_switch",
+  "signed_out",
   // Self-serve offline activation (`/auth/offline/activate`).
   "offline_activation_disabled",
   "offline_activation_requires_perpetual",
@@ -72,6 +75,8 @@ const DEFINITIVE_ERROR_CODES = new Set([
   "invalid_app",
   "app_secret_required",
   "signature_mismatch",
+  "kill_switch",
+  "signed_out",
   "offline_activation_disabled",
   "offline_activation_requires_perpetual",
   "offline_activation_requires_seats",
@@ -104,6 +109,12 @@ const TRANSIENT_ERROR_CODES = new Set([
   "file_write_failed",
   "unknown_error",
 ]);
+// The codes of the kill switch and of "sign out everywhere". The server sends
+// them only inside a signed refusal, next to an unsigned code that older SDKs
+// know (`app_disabled`, `session_expired`). They end a session, so this SDK
+// takes them from a refusal it has verified and from nowhere else: as the
+// unsigned `error` of an answer they are `unexpected_response`.
+const SIGNED_ONLY_ERROR_CODES = new Set(["kill_switch", "signed_out"]);
 const SERVER_ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 // The same for the SDK's own checks of an answer, some of which name a field
 // in its spelling (missing_sessionToken).
@@ -131,13 +142,17 @@ export function isTransientError(errorOrCode) {
  * `code` for server errors, with two exceptions: a `rate_limited` answer
  * that names its limit or its wait carries that after the code
  * (`rate_limited: ...`), and `app_secret_required` carries what to change
- * after the code (`app_secret_required: ...`).
+ * after the code (`app_secret_required: ...`). For `kill_switch` the text
+ * you wrote in the dashboard follows the code, and `killSwitchMessage` holds
+ * that text alone (`null` when you wrote none, and for every other code).
  */
 export class AuthForgeError extends Error {
   constructor(code, message = code, options = undefined) {
     super(message, options);
     this.name = "AuthForgeError";
     this.code = code;
+    const text = options?.killSwitchMessage;
+    this.killSwitchMessage = typeof text === "string" && text !== "" ? text : null;
   }
 
   /** True when retrying later can succeed. */
@@ -1438,7 +1453,7 @@ export class AuthForgeClient {
       throw this._toAuthForgeError(error);
     }
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new AuthForgeError(this._extractServerError(responseObject), this._serverErrorMessage(responseObject));
+      throw this._failureFrom(responseObject, { licenseKey: body.licenseKey, hwid: body.hwid, nonce: body.nonce });
     }
     const file = responseObject.file;
     if (typeof file !== "string" || file.length === 0) {
@@ -1902,6 +1917,10 @@ export class AuthForgeClient {
       licenseKey,
       hwid: this._hwid,
       nonce: this._generateNonce(),
+      // The session being renewed, expired or not. After "sign out
+      // everywhere" the server renews only for a device that shows a session
+      // issued since then; without it every later renewal would be refused.
+      ...(this._sessionToken ? { sessionToken: this._sessionToken } : {}),
     };
     if (this.ttlSeconds !== null) {
       body.ttlSeconds = this.ttlSeconds;
@@ -2114,6 +2133,97 @@ export class AuthForgeClient {
   }
 
   /**
+   * The failure of an answer whose unsigned `status` is not a success.
+   * `request` is what the answer has to be bound to: the `licenseKey`, the
+   * `hwid` and the `nonce` this client sent (for a check-in, the license key
+   * of its session).
+   *
+   * - No signed part (no `payload`, no `signature`): the unsigned `error`, as
+   *   in every release before 3.2.0. The two codes that only a signed
+   *   refusal may carry are `unexpected_response` here.
+   * - A signed part that verifies and is bound to this request: the code
+   *   inside it (`kill_switch`, `signed_out`), and for the kill switch the
+   *   seller's message. The unsigned `error` beside it is ignored.
+   * - A signed part that does not verify, or that was signed for another
+   *   request, device, license or app, or that is no refusal:
+   *   `unexpected_response`, a transient code. It is treated as an answer
+   *   that got damaged on the way, so it ends no session.
+   */
+  _failureFrom(responseObject, request) {
+    const signed = this._readSignedFailure(responseObject, request);
+    if (signed.kind === "accepted") {
+      if (signed.code === "kill_switch" && signed.message !== null) {
+        return new AuthForgeError(signed.code, `${signed.code}: ${signed.message}`, {
+          killSwitchMessage: signed.message,
+        });
+      }
+      return new AuthForgeError(signed.code, signed.code);
+    }
+    if (signed.kind === "rejected") {
+      return new AuthForgeError("unexpected_response", `unexpected_response: ${signed.reason}`);
+    }
+    const code = this._extractServerError(responseObject);
+    if (SIGNED_ONLY_ERROR_CODES.has(code)) {
+      return new AuthForgeError("unexpected_response", `unexpected_response: ${code} without a signed refusal`);
+    }
+    return new AuthForgeError(code, this._serverErrorMessage(responseObject));
+  }
+
+  /**
+   * Read the signed part of a refusal (the server's
+   * public-auth/signed-failure.ts; the shared cases are in
+   * `signed_failure_vectors.json`). Returns `{ kind: "unsigned" }` when the
+   * answer has none, `{ kind: "accepted", code, message }` when it verifies
+   * and is this request's, and `{ kind: "rejected", reason }` otherwise.
+   *
+   * Accepted means all of: the signature over the payload text verifies with
+   * one of this client's public keys; the payload is a JSON object whose own
+   * `status` is exactly `failed` and whose `error` is a code; its `appId`,
+   * `licenseKey` and `hwid` are strings equal to this client's app id and to
+   * the request's values; its `nonce` is the request's (a request that sent
+   * none accepts only a payload that has none). Nothing is taken from a
+   * payload before its signature has verified.
+   */
+  _readSignedFailure(responseObject, request) {
+    const payload = responseObject?.payload;
+    const signature = responseObject?.signature;
+    const absent = (value) => value === undefined || value === null;
+    if (absent(payload) && absent(signature)) {
+      return { kind: "unsigned" };
+    }
+    const rejected = (reason) => ({ kind: "rejected", reason });
+    if (typeof payload !== "string" || payload === "" || typeof signature !== "string" || signature === "") {
+      return rejected("the refusal's signed part is incomplete");
+    }
+    try {
+      this._verifySignature(payload, signature);
+    } catch {
+      return rejected("the refusal's signature does not verify");
+    }
+    let body;
+    try {
+      body = this._decodePayloadJson(payload);
+    } catch {
+      return rejected("the signed payload is not a refusal");
+    }
+    if (body.status !== "failed" || typeof body.error !== "string" || !SERVER_ERROR_CODE_RE.test(body.error)) {
+      return rejected("the signed payload is not a refusal");
+    }
+    const same = (signedValue, sent) => typeof sent === "string" && typeof signedValue === "string" && signedValue === sent;
+    const nonceMatches = absent(request?.nonce) ? !Object.hasOwn(body, "nonce") : same(body.nonce, request.nonce);
+    if (
+      !same(body.appId, this.appId) ||
+      !same(body.licenseKey, request?.licenseKey) ||
+      !same(body.hwid, request?.hwid) ||
+      !nonceMatches
+    ) {
+      return rejected("the signed refusal is not for this request");
+    }
+    const message = typeof body.message === "string" && body.message !== "" ? body.message : null;
+    return { kind: "accepted", code: body.error, message };
+  }
+
+  /**
    * `binding` is the `{ hwid, licenseKey }` of the request (validate,
    * renewal) or of the session (check-in). The server echoes both into the
    * signed payload; a response naming another device or license is a valid
@@ -2123,7 +2233,11 @@ export class AuthForgeClient {
    */
   _parseValidateSuccess(responseObject, expectedNonce, binding = null) {
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new AuthForgeError(this._extractServerError(responseObject), this._serverErrorMessage(responseObject));
+      throw this._failureFrom(responseObject, {
+        licenseKey: binding?.licenseKey,
+        hwid: binding?.hwid,
+        nonce: expectedNonce,
+      });
     }
 
     const rawPayloadB64 = this._requireStr(responseObject, "payload");

@@ -1077,6 +1077,7 @@ test("isTransientError: only the definitive allowlist is fatal", () => {
     "expired",
     "hwid_mismatch",
     "invalid_app",
+    "kill_switch",
     "malformed_request",
     "offline_activation_disabled",
     "offline_activation_limit_reached",
@@ -1086,6 +1087,7 @@ test("isTransientError: only the definitive allowlist is fatal", () => {
     "revoked",
     "session_expired",
     "signature_mismatch",
+    "signed_out",
   ]);
   for (const code of definitiveErrorCodes) {
     assert.equal(isTransientError(code), false, code);
@@ -1164,21 +1166,32 @@ function sessionSigner() {
      * it (public-auth/signed-failure.ts). `outer` replaces unsigned fields of
      * the answer, as someone between the app and the server can.
      */
-    refusal(request, { licenseKey = request.body.licenseKey ?? CLOCK_LICENSE_KEY, outer = {} } = {}) {
-      const payloadObject = {
+    refusal(
+      request,
+      {
+        licenseKey = request.body.licenseKey ?? CLOCK_LICENSE_KEY,
+        outer = {},
+        status = 200,
+        signedError = "kill_switch",
+        message = "This version has been withdrawn.",
+        edit = (p) => p,
+      } = {},
+    ) {
+      const payloadObject = edit({
         status: "failed",
-        error: "kill_switch",
-        message: "This version has been withdrawn.",
+        error: signedError,
+        ...(message !== null ? { message } : {}),
         appId: request.body.appId,
         licenseKey,
         hwid: request.body.hwid,
         ...(request.body.nonce !== undefined ? { nonce: request.body.nonce } : {}),
         timestamp: new Date(CLOCK_START * 1000).toISOString(),
         requestId: "00000000-0000-4000-8000-000000000001",
-      };
+      });
       const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
       const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
-      return [200, { status: "failed", error: "app_disabled", payload, signature, keyId: "test-key", ...outer }];
+      const unsignedError = signedError === "signed_out" ? "session_expired" : "app_disabled";
+      return [status, { status: "failed", error: unsignedError, payload, signature, keyId: "test-key", ...outer }];
     },
   };
 }
@@ -1234,7 +1247,17 @@ test("a check-in answered session_expired renews the session: new token, both va
       await client._heartbeatTick();
       assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]);
       const renew = requests[2].body;
-      assert.deepEqual(Object.keys(renew).sort(), ["appId", "appSecret", "hwid", "licenseKey", "nonce", "ttlSeconds"]);
+      assert.deepEqual(Object.keys(renew).sort(), [
+        "appId",
+        "appSecret",
+        "hwid",
+        "licenseKey",
+        "nonce",
+        "sessionToken",
+        "ttlSeconds",
+      ]);
+      // The session being renewed: the one the check-in before it showed.
+      assert.equal(renew.sessionToken, requests[1].body.sessionToken);
       assert.equal(renew.appId, "clock-app");
       assert.equal(renew.appSecret, "clock-secret");
       assert.equal(renew.licenseKey, CLOCK_LICENSE_KEY);
@@ -1627,6 +1650,305 @@ test("a check-in or a renewal answered with a signed refusal as a success keeps 
       },
     );
   }
+});
+
+// P1-21b (AuthForge issue #110): the kill switch and "sign out everywhere".
+// The server signs these two refusals; the shared cases come from the
+// platform's tests/fixtures/signed-failure-vectors.json, copied unchanged.
+const signedFailureVectors = JSON.parse(await readFile(path.join(here, "signed_failure_vectors.json"), "utf8"));
+
+test("signed failure vectors: every case verifies and is accepted exactly as the file says", async () => {
+  assert.equal(signedFailureVectors.cases.length, 11);
+  for (const vector of signedFailureVectors.cases) {
+    const { request, response } = vector;
+    const client = new AuthForgeClient({
+      appId: request.appId,
+      publicKey: signedFailureVectors.publicKey,
+      apiBaseUrl: "http://127.0.0.1:9",
+      hwidOverride: request.hwid,
+    });
+    let verifies = false;
+    if (typeof response.payload === "string" && typeof response.signature === "string") {
+      try {
+        client._verifySignature(response.payload, response.signature);
+        verifies = true;
+      } catch {
+        verifies = false;
+      }
+    }
+    assert.equal(verifies, vector.shouldVerify, `${vector.id}: shouldVerify`);
+
+    const read = client._readSignedFailure(response, request);
+    assert.equal(read.kind === "accepted", vector.shouldAccept, `${vector.id}: shouldAccept`);
+    const failure = client._failureFrom(response, request);
+    if (vector.shouldAccept) {
+      assert.equal(read.code, vector.expect.error, `${vector.id}: code`);
+      assert.equal(read.message, vector.expect.message ?? null, `${vector.id}: message`);
+      assert.equal(failure.code, vector.expect.error, `${vector.id}: reported code`);
+      assert.equal(failure.fatal, true, `${vector.id}: definitive`);
+      assert.equal(failure.killSwitchMessage, vector.expect.message ?? null, `${vector.id}: killSwitchMessage`);
+    } else if (response.payload === undefined) {
+      // No signed part: the unsigned code, as before 3.2.0.
+      assert.equal(read.kind, "unsigned", vector.id);
+      assert.equal(failure.code, response.error, vector.id);
+      assert.equal(failure.killSwitchMessage, null, vector.id);
+    } else {
+      // A signed part that is not this request's refusal: a transient
+      // failure, never the kill switch and never the unsigned code.
+      assert.equal(read.kind, "rejected", vector.id);
+      assert.equal(failure.code, "unexpected_response", vector.id);
+      assert.equal(failure.transient, true, vector.id);
+      assert.equal(failure.killSwitchMessage, null, vector.id);
+    }
+  }
+});
+
+test("signed failure vectors: the same cases through validateLicense() against a local server", async () => {
+  for (const vector of signedFailureVectors.cases) {
+    const { request, response } = vector;
+    await withRecordingServer(
+      () => [response.error === "session_expired" ? 401 : 403, response],
+      async (apiBaseUrl, requests) => {
+        const client = new AuthForgeClient({
+          appId: request.appId,
+          publicKey: signedFailureVectors.publicKey,
+          apiBaseUrl,
+          hwidOverride: request.hwid,
+        });
+        // The SDK sends a nonce with every request, so the case without one
+        // is sent with a nonce and must then be refused as not this request's.
+        const nonce = request.nonce ?? "00000000000000000000000000000000";
+        client._generateNonce = () => nonce;
+        const result = await client.validateLicense(request.licenseKey);
+        assert.equal(requests[0].body.nonce, nonce, vector.id);
+        assert.equal(result.valid, false, vector.id);
+        const accepted = vector.shouldAccept && request.nonce !== undefined;
+        const expected = accepted ? vector.expect.error : response.payload === undefined ? response.error : "unexpected_response";
+        assert.equal(result.code, expected, vector.id);
+        assert.equal(result.error.killSwitchMessage, accepted ? (vector.expect.message ?? null) : null, vector.id);
+      },
+    );
+  }
+});
+
+test("a kill switch answer that is not this request's signed refusal never ends a session", async () => {
+  const other = sessionSigner();
+  const cases = [
+    ["signed with another key", (signer, request) => other.refusal(request, { status: 403 })],
+    ["for another device", (signer, request) => signer.refusal(request, { status: 403, edit: (p) => ({ ...p, hwid: "other-hwid" }) })],
+    ["for another license", (signer, request) => signer.refusal(request, { status: 403, licenseKey: "OTHER-KEY" })],
+    ["for another app", (signer, request) => signer.refusal(request, { status: 403, edit: (p) => ({ ...p, appId: "other-app" }) })],
+    ["no nonce in the payload", (signer, request) => signer.refusal(request, { status: 403, edit: ({ nonce, ...p }) => p })],
+    ["signed status is not failed", (signer, request) => signer.refusal(request, { status: 403, edit: (p) => ({ ...p, status: "FAILED" }) })],
+    ["no code in the payload", (signer, request) => signer.refusal(request, { status: 403, edit: ({ error, ...p }) => p })],
+    ["payload without a signature", (signer, request) => signer.refusal(request, { status: 403, outer: { signature: undefined } })],
+    ["signature without a payload", (signer, request) => signer.refusal(request, { status: 403, outer: { payload: undefined } })],
+    ["payload that is not text", (signer, request) => signer.refusal(request, { status: 403, outer: { payload: 7 } })],
+    ["unsigned code kill_switch", () => [403, { status: "failed", error: "kill_switch" }]],
+    ["unsigned code signed_out", () => [401, { status: "failed", error: "signed_out" }]],
+    ["a session payload in a failure", (signer, request) => {
+      const [, success] = signer.answer(request);
+      return [403, { ...success, status: "failed", error: "app_disabled" }];
+    }],
+  ];
+  for (const [label, forged] of cases) {
+    for (const refusedPath of ["/auth/heartbeat", "/auth/renew"]) {
+      const at = `${label}, ${refusedPath}`;
+      const signer = sessionSigner();
+      await withRecordingServer(
+        (request) => {
+          if (request.path === "/auth/validate") return signer.answer(request);
+          if (request.path === refusedPath) return forged(signer, request);
+          return [401, { status: "failed", error: "session_expired" }];
+        },
+        async (apiBaseUrl, requests) => {
+          const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), true, at);
+          const sessionToken = client._sessionToken;
+          advance(60);
+          await client._heartbeatTick();
+          assert.equal(paths(requests).at(-1), refusedPath, at);
+          assert.deepEqual(failures, [["heartbeat_failed", "unexpected_response"]], at);
+          assert.equal(client.getLastFailure().error.transient, true, at);
+          assert.equal(client.getLastFailure().error.killSwitchMessage, null, at);
+          assert.equal(client.isAuthenticated(), true, at);
+          assert.equal(client._sessionToken, sessionToken, at);
+        },
+      );
+    }
+  }
+  // The limit of this: an answer with no signed part at all still carries
+  // the codes that ended a session before 3.2.0 (a pause, an owner ban).
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => (request.path === "/auth/validate" ? signer.answer(request) : [403, { status: "failed", error: "app_disabled" }]),
+    async (apiBaseUrl) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [["heartbeat_failed", "app_disabled"]]);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+test("the kill switch is reported with its code and message, and the SDK does not exit unless asked to", async () => {
+  const realExit = process.exit;
+  const realWarn = console.warn;
+  const exits = [];
+  process.exit = (code) => {
+    exits.push(code);
+  };
+  console.warn = () => {};
+  try {
+    for (const [label, overrides, expectedExits] of [
+      ["a failure callback", {}, []],
+      ["no failure callback", { onFailure: null }, []],
+      ["exitOnFailure with a callback", { exitOnFailure: true }, []],
+      // 2.0.1's behaviour, only for an app that asks for it.
+      ["exitOnFailure and no callback", { exitOnFailure: true, onFailure: null }, [1, 1, 1]],
+    ]) {
+      exits.length = 0;
+      const signer = sessionSigner();
+      let killed = false;
+      let checkInExpired = false;
+      await withRecordingServer(
+        (request) => {
+          if (checkInExpired && request.path === "/auth/heartbeat") return [401, { status: "failed", error: "session_expired" }];
+          return killed ? signer.refusal(request, { status: 403, licenseKey: CLOCK_LICENSE_KEY }) : signer.answer(request);
+        },
+        async (apiBaseUrl, requests) => {
+          const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, {
+            onlineHeartbeat: true,
+            ...overrides,
+          });
+          const reported = [];
+          if (overrides.onFailure !== null) {
+            client.onFailure = (reason, error) => {
+              failures.push([reason, error.code]);
+              reported.push(error);
+            };
+          }
+          // A check-in.
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), true, label);
+          killed = true;
+          advance(60);
+          await client._heartbeatTick();
+          assert.equal(client.isAuthenticated(), false, label);
+          assert.equal(client.getLastFailure().reason, "heartbeat_failed", label);
+          assert.equal(client.getLastFailure().code, "kill_switch", label);
+          assert.equal(client.getLastFailure().error.killSwitchMessage, "This version has been withdrawn.", label);
+          assert.equal(client.getLastFailure().error.message, "kill_switch: This version has been withdrawn.", label);
+          assert.equal(client.getLastFailure().error.fatal, true, label);
+          // A login.
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), false, label);
+          assert.equal(client.getLastFailure().reason, "login_failed", label);
+          assert.equal(client.getLastFailure().code, "kill_switch", label);
+          assert.equal(client.getLastFailure().error.killSwitchMessage, "This version has been withdrawn.", label);
+          // A renewal, after a check-in answered session_expired.
+          killed = false;
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), true, label);
+          killed = true;
+          checkInExpired = true;
+          advance(60);
+          await client._heartbeatTick();
+          assert.equal(paths(requests).at(-1), "/auth/renew", label);
+          assert.equal(requests.at(-1).body.sessionToken, requests.at(-2).body.sessionToken, label);
+          assert.equal(typeof requests.at(-1).body.sessionToken, "string", label);
+          assert.equal(client.isAuthenticated(), false, label);
+          assert.equal(client.getLastFailure().code, "kill_switch", label);
+          if (overrides.onFailure !== null) {
+            assert.deepEqual(
+              failures,
+              [
+                ["heartbeat_failed", "kill_switch"],
+                ["login_failed", "kill_switch"],
+                ["heartbeat_failed", "kill_switch"],
+              ],
+              label,
+            );
+            assert.ok(reported.every((error) => error.killSwitchMessage === "This version has been withdrawn."), label);
+          }
+          assert.deepEqual(exits, expectedExits, label);
+        },
+      );
+    }
+  } finally {
+    process.exit = realExit;
+    console.warn = realWarn;
+  }
+});
+
+test("validateLicense() and activateOffline() report the kill switch; a signed code this SDK does not know is passed on", async () => {
+  const signer = sessionSigner();
+  await withRecordingServer(
+    (request) => signer.refusal(request, { status: 403, message: "Closed for maintenance.\nBack on Monday." }),
+    async (apiBaseUrl, requests) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+      const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+      assert.equal(result.valid, false);
+      assert.equal(result.code, "kill_switch");
+      assert.equal(result.error.killSwitchMessage, "Closed for maintenance.\nBack on Monday.");
+      await assert.rejects(
+        () => client.activateOffline(CLOCK_LICENSE_KEY),
+        (error) =>
+          error instanceof AuthForgeError &&
+          error.code === "kill_switch" &&
+          error.fatal === true &&
+          error.killSwitchMessage === "Closed for maintenance.\nBack on Monday.",
+      );
+      assert.deepEqual(paths(requests), ["/auth/validate", "/auth/offline/activate"]);
+      assert.deepEqual(failures, []);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+  for (const [signedError, fatal] of [
+    ["revoked", true],
+    ["some_future_code", false],
+  ]) {
+    await withRecordingServer(
+      (request) => signer.refusal(request, { status: 403, signedError, message: "not the kill switch" }),
+      async (apiBaseUrl) => {
+        const { client } = clockClient(apiBaseUrl, signer.publicKey);
+        const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+        assert.equal(result.code, signedError);
+        assert.equal(result.error.fatal, fatal, signedError);
+        // The message belongs to the kill switch alone.
+        assert.equal(result.error.killSwitchMessage, null, signedError);
+        assert.equal(result.error.message, signedError);
+      },
+    );
+  }
+});
+
+test("signed_out at a check-in ends the session without a renewal, and the next login works", async () => {
+  const signer = sessionSigner();
+  let signedOut = false;
+  await withRecordingServer(
+    (request) =>
+      signedOut && request.path !== "/auth/validate"
+        ? signer.refusal(request, { status: 401, signedError: "signed_out", message: null, licenseKey: CLOCK_LICENSE_KEY })
+        : signer.answer(request),
+    async (apiBaseUrl, requests) => {
+      for (const onlineHeartbeat of [true, false]) {
+        requests.length = 0;
+        signedOut = false;
+        const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat });
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        signedOut = true;
+        // In the default mode the check-in is the refresh near the end of the session.
+        advance(onlineHeartbeat ? 60 : 3000);
+        await client._heartbeatTick();
+        assert.deepEqual(paths(requests), ["/auth/validate", "/auth/heartbeat"], `online ${onlineHeartbeat}`);
+        assert.deepEqual(failures, [["heartbeat_failed", "signed_out"]]);
+        assert.equal(client.getLastFailure().error.fatal, true);
+        assert.equal(client.isAuthenticated(), false);
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        assert.equal(Object.hasOwn(requests.at(-1).body, "sessionToken"), false);
+      }
+    },
+  );
 });
 
 test("a license that expires before the session shortens it", async () => {
@@ -3816,7 +4138,7 @@ for (const [label, appSecret] of [
     const keyOnly = ["appId", "hwid", "licenseKey", "nonce"];
     assert.deepEqual(Object.keys(login).sort(), keyOnly);
     assert.deepEqual(Object.keys(validate).sort(), keyOnly);
-    assert.deepEqual(Object.keys(renew).sort(), keyOnly);
+    assert.deepEqual(Object.keys(renew).sort(), [...keyOnly, "sessionToken"]);
     assert.deepEqual(Object.keys(activate).sort(), keyOnly);
     assert.deepEqual(Object.keys(selfBan).sort(), [
       "appId",
@@ -3844,7 +4166,7 @@ test("a client with an app secret sends it on login, validateLicense, renewal, s
   const withSecret = ["appId", "appSecret", "hwid", "licenseKey", "nonce"];
   assert.deepEqual(Object.keys(login).sort(), withSecret);
   assert.deepEqual(Object.keys(validate).sort(), withSecret);
-  assert.deepEqual(Object.keys(renew).sort(), withSecret);
+  assert.deepEqual(Object.keys(renew).sort(), [...withSecret, "sessionToken"]);
   assert.deepEqual(Object.keys(activate).sort(), withSecret);
 });
 
@@ -3856,7 +4178,9 @@ for (const ttlSeconds of [null, 7200]) {
     });
     const base = ["appId", "appSecret", "licenseKey", "hwid", "nonce"];
     for (const body of [login, validate, renew]) {
-      assert.deepEqual(Object.keys(body), [...base, ...(ttlSeconds ? ["ttlSeconds"] : []), "appVersion"]);
+      // A renewal also shows the session it renews.
+      const own = body === renew ? ["sessionToken"] : [];
+      assert.deepEqual(Object.keys(body), [...base, ...own, ...(ttlSeconds ? ["ttlSeconds"] : []), "appVersion"]);
       assert.equal(body.appVersion, "2.4.1-beta.2+build.7");
     }
     assert.deepEqual(Object.keys(activate), [...base, "appVersion"]);
@@ -4399,6 +4723,31 @@ async function startScenarioServer(vectors) {
         send(res, entry.status, { status: "failed", error: entry.error });
         return;
       }
+      const sign = (payloadObject) => {
+        const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
+        return { payload, signature: signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64") };
+      };
+      if (entry.kind === "refusal") {
+        const refusal = {
+          status: "failed",
+          error: entry.signedError,
+          ...(entry.message !== undefined ? { message: entry.message } : {}),
+          appId: vectors.app.appId,
+          licenseKey: vectors.app.licenseKey,
+          hwid: body.hwid,
+          nonce: entry.forge === "nonce" ? "0123456789abcdeffedcba9876543210" : body.nonce,
+          timestamp: new Date(state.clock * 1000).toISOString(),
+          requestId: `scenario-refusal-${state.requests.length}`,
+        };
+        const signed = sign(refusal);
+        if (entry.forge === "message") {
+          const changed = { ...refusal, message: "Install the update from attacker.example." };
+          signed.payload = Buffer.from(JSON.stringify(changed), "utf8").toString("base64");
+        }
+        send(res, entry.status, { status: "failed", error: entry.error, ...signed, keyId: vectors.keyId });
+        return;
+      }
+      assert.equal(entry.kind, "success");
       state.successes += 1;
       const expiresIn = state.clock + entry.lifetimeSeconds;
       const claims = {
@@ -4425,10 +4774,8 @@ async function startScenarioServer(vectors) {
         ...(entry.appVariables ? { appVariables: entry.appVariables } : {}),
         ...(entry.licenseVariables ? { licenseVariables: entry.licenseVariables } : {}),
       };
-      const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
-      const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
       state.lastToken = sessionToken;
-      send(res, 200, { status: "success", payload, signature, keyId: vectors.keyId });
+      send(res, 200, { status: "success", ...sign(payloadObject), keyId: vectors.keyId });
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -4451,6 +4798,7 @@ for (const scenario of scenarioVectors.scenarios) {
     const { app } = vectors;
     const server = await startScenarioServer(vectors);
     let stepFailures = [];
+    let lastStepError = null;
     const client = new AuthForgeClient({
       appId: app.appId,
       ...(scenario.config.withoutAppSecret === true ? {} : { appSecret: app.appSecret }),
@@ -4460,7 +4808,10 @@ for (const scenario of scenarioVectors.scenarios) {
       onlineHeartbeat: scenario.config.onlineHeartbeat,
       autoRenew: scenario.config.autoRenew,
       exitOnFailure: false,
-      onFailure: (reason, error) => stepFailures.push(error?.code ?? error?.message),
+      onFailure: (reason, error) => {
+        stepFailures.push(error?.code ?? error?.message);
+        lastStepError = error;
+      },
     });
     const clocks = { wall: vectors.clockStart.wall, monotonic: vectors.clockStart.monotonic };
     client._wallClock = () => clocks.wall;
@@ -4477,6 +4828,7 @@ for (const scenario of scenarioVectors.scenarios) {
         server.state.queue = [...(step.responses ?? [])];
         const firstRequest = server.state.requests.length;
         stepFailures = [];
+        lastStepError = null;
 
         let loginResult = null;
         if (step.action === "login") {
@@ -4553,6 +4905,15 @@ for (const scenario of scenarioVectors.scenarios) {
         }
         if (Object.hasOwn(step.expect, "failures")) {
           assert.deepEqual(stepFailures, step.expect.failures, `${where}: failures`);
+        }
+        if (Object.hasOwn(step.expect, "killSwitchMessage")) {
+          assert.ok(lastStepError instanceof AuthForgeError, `${where}: the step reported a failure`);
+          assert.equal(lastStepError.killSwitchMessage, step.expect.killSwitchMessage, `${where}: killSwitchMessage`);
+          assert.equal(
+            client.getLastFailure()?.error?.killSwitchMessage,
+            step.expect.killSwitchMessage,
+            `${where}: killSwitchMessage (getLastFailure)`,
+          );
         }
       }
       assert.equal(scenarioHwid, client.getHwid());

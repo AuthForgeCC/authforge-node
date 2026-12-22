@@ -211,9 +211,16 @@ export type ValidateLicenseResult = ValidateLicenseSuccess | ValidateLicenseFail
  * `code` stays `app_secret_required`.
  */
 export declare class AuthForgeError extends Error {
-  constructor(code: string, message?: string, options?: { cause?: unknown });
+  constructor(code: string, message?: string, options?: { cause?: unknown; killSwitchMessage?: string | null });
   readonly name: "AuthForgeError";
   readonly code: string;
+  /**
+   * For `kill_switch`: the text the app's owner wrote for the app's users
+   * when switching the app off, taken from the refusal AuthForge signed.
+   * Plain text of up to 200 characters. `null` when there is none, and for
+   * every other code. `message` holds it too, after `kill_switch: `.
+   */
+  readonly killSwitchMessage: string | null;
   /**
    * `true` unless `code` is in `definitiveErrorCodes`: network failures,
    * `rate_limited`, `system_error`, `no_credits`, `http_error_<status>`,
@@ -224,7 +231,8 @@ export declare class AuthForgeError extends Error {
   /**
    * `true` when `code` is in `definitiveErrorCodes` (`revoked`, `expired`,
    * `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`,
-   * `app_disabled`, `invalid_app`, `signature_mismatch`, and the
+   * `app_disabled`, `invalid_app`, `signature_mismatch`, `kill_switch`,
+   * `signed_out`, and the
    * `OfflineActivationErrorCode`s). After a fatal `heartbeat_failed` the
    * stored session has already been cleared.
    */
@@ -244,7 +252,13 @@ export declare function isTransientError(errorOrCode: unknown): boolean;
  */
 export declare const transientErrorCodes: readonly string[];
 
-/** The only codes treated as a definitive verdict (fatal). */
+/**
+ * The only codes treated as a definitive verdict (fatal). `kill_switch` (the
+ * app was switched off for its users) and `signed_out` ("sign out
+ * everywhere" on the license) are reported only from a refusal the server
+ * signed for the request at hand; an answer that carries either without a
+ * valid signature is `unexpected_response`, which is transient.
+ */
 export declare const definitiveErrorCodes: readonly string[];
 
 export declare function verifyPayloadSignatureEd25519(

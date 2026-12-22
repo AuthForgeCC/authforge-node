@@ -175,9 +175,10 @@ Notes:
 - `session_expired` is also raised locally when the session's lifetime runs out and it cannot be renewed (or `autoRenew` is off). With `autoRenew`, a check-in answered `session_expired` renews first.
 - `signature_mismatch` (SDK code) is raised for a bad signature and for a signed login, check-in or renewal response whose `hwid` or `licenseKey` is not this client's.
 - Check-ins keep the app and license variables from `login()`; a new `login()` or a renewal replaces them.
+- `kill_switch` (the app's owner switched the app off for its users) and `signed_out` ("sign out everywhere" on the license; a new `login()` works) are reported only from a refusal the server signed for this very request. Both are definitive. `error.killSwitchMessage` is the owner's text for the app's users, or `null`. An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 
 Heartbeat failure classification (`AuthForgeError.transient` / `isTransientError()`):
-- **Definitive** (allowlist, exported as `definitiveErrorCodes`): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, plus the self-serve activation codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`. The SDK clears the stored session and stops check-ins before calling `onFailure`.
+- **Definitive** (allowlist, exported as `definitiveErrorCodes`): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, `kill_switch`, `signed_out`, plus the self-serve activation codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected`. The SDK clears the stored session and stops check-ins before calling `onFailure`.
 - **Transient**: everything else, including `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `unexpected_response`, every `http_error_<status>` and unknown codes. The session is kept and the SDK checks in again next interval; once the session's lifetime is over it renews (`autoRenew`), and if that fails too the failure becomes a definitive `session_expired`. In the default mode, transient refresh and renewal failures are not reported at all.
 - A failed check-in is a verdict only when its body is `{"status":"failed","error":"<code>"}`; any other failure body is `unexpected_response` (raw `status`/`error` in the message).
 - Only `rate_limited` (or a 429 with no error code) is retried inside the request (2s, then 5s), plus one retry after 2s when no HTTP response arrived at all. Every attempt carries a fresh nonce. `no_credits`, `demo_quota_exceeded` and `app_burn_cap_reached` are never retried immediately.
@@ -222,6 +223,21 @@ if ((await client.login(licenseKey)) && client.isUpdateRequired()) {
 ```
 
 `onMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `messageStatePath` names another one, and `messageStatePath: ""` writes none. `getAppMessages()` lists all current ones. `isUpdateRequired()` is `null` when the SDK cannot tell (no session, or `appVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```js
+onFailure: (reason, error) => {
+  if (error.code === "kill_switch") {
+    showNotice(error.killSwitchMessage ?? "This app is not available at the moment."); // plain text
+    requestShutdown(); // the SDK never ends the process for this
+  }
+},
+```
+
+It arrives at the next `login()`, refresh or renewal in the default mode (at most one session lifetime later), and within one `heartbeatInterval` with `onlineHeartbeat: true`. An offline file never learns of it.
 
 ### Graceful shutdown
 
@@ -314,6 +330,8 @@ const onFailure = (reason, error) => {
 
 ## Do NOT
 
+- Do not render `error.killSwitchMessage` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
 - Do not end the app because of `isUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it - leave `appSecret` out; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
