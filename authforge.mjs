@@ -1152,6 +1152,20 @@ export class AuthForgeClient {
   }
 
   /**
+   * The lifetime of a signed session (`_signedSessionLifetime()`), which must
+   * have some left: a session that is already over is refused with
+   * `session_expired`, by `login()`, a renewal, a check-in and
+   * `validateLicense()` alike.
+   */
+  _requireSessionLifetime(parsed) {
+    const lifetime = this._signedSessionLifetime(parsed);
+    if (!(lifetime > 0)) {
+      throw new AuthForgeError("session_expired", "session_expired: the signed session has no lifetime left");
+    }
+    return lifetime;
+  }
+
+  /**
    * The time to judge a message's end by, in Unix seconds. For an online
    * session it is the signed time of the latest answer plus the time since it
    * arrived, so a local clock that is wrong does not matter. An offline file
@@ -2063,6 +2077,8 @@ export class AuthForgeClient {
         hwid: body.hwid,
         licenseKey: body.licenseKey,
       });
+      // As login() does: a signed session whose lifetime is over is refused.
+      this._requireSessionLifetime(parsed);
       return {
         valid: true,
         sessionToken: parsed.sessionToken,
@@ -2132,6 +2148,18 @@ export class AuthForgeClient {
       }
     }
 
+    // A refusal the server signed (the kill switch, a sign-out) says
+    // `status: "failed"` inside the payload. It is never a session, whatever
+    // the unsigned status beside the payload says: that one can be changed
+    // on the way. It is no verdict on the license either, so the code is a
+    // transient one.
+    if (typeof payloadObject.status === "string" && payloadObject.status.trim().toLowerCase() === "failed") {
+      throw new AuthForgeError(
+        "unexpected_response",
+        "unexpected_response: the signed payload is a refusal, the answer says success",
+      );
+    }
+
     const sessionToken = String(payloadObject.sessionToken ?? "").trim();
     if (!sessionToken) {
       throw new Error("missing_sessionToken");
@@ -2199,10 +2227,7 @@ export class AuthForgeClient {
    */
   _applySignedResponse(responseObject, expectedNonce, licenseKey, context = "validate", binding = null) {
     const parsed = this._parseValidateSuccess(responseObject, expectedNonce, binding);
-    const lifetime = this._signedSessionLifetime(parsed);
-    if (!(lifetime > 0)) {
-      throw new AuthForgeError("session_expired", "session_expired: the signed session has no lifetime left");
-    }
+    const lifetime = this._requireSessionLifetime(parsed);
 
     if (licenseKey !== null) {
       this._licenseKey = licenseKey;

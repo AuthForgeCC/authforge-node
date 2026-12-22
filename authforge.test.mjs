@@ -1159,6 +1159,27 @@ function sessionSigner() {
       const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
       return [200, { status: "success", payload, signature, keyId: "test-key" }];
     },
+    /**
+     * The kill switch's signed refusal to this request, as the server writes
+     * it (public-auth/signed-failure.ts). `outer` replaces unsigned fields of
+     * the answer, as someone between the app and the server can.
+     */
+    refusal(request, { licenseKey = request.body.licenseKey ?? CLOCK_LICENSE_KEY, outer = {} } = {}) {
+      const payloadObject = {
+        status: "failed",
+        error: "kill_switch",
+        message: "This version has been withdrawn.",
+        appId: request.body.appId,
+        licenseKey,
+        hwid: request.body.hwid,
+        ...(request.body.nonce !== undefined ? { nonce: request.body.nonce } : {}),
+        timestamp: new Date(CLOCK_START * 1000).toISOString(),
+        requestId: "00000000-0000-4000-8000-000000000001",
+      };
+      const payload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64");
+      const signature = signEd25519(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
+      return [200, { status: "failed", error: "app_disabled", payload, signature, keyId: "test-key", ...outer }];
+    },
   };
 }
 
@@ -1505,6 +1526,107 @@ test("login refuses a signed session with no lifetime left, as session_expired",
       assert.equal(client.getSessionKind(), null);
     },
   );
+});
+
+test("validateLicense refuses a signed session with no lifetime left, as session_expired", async () => {
+  const signer = sessionSigner();
+  for (const [label, options] of [
+    ["no lifetime", { lifetime: 0 }],
+    ["an end before the signed time", { lifetime: -60 }],
+    ["a license that ended before the signed time", { edit: (p) => ({ ...p, licenseExpiresAt: new Date((CLOCK_START - 60) * 1000).toISOString() }) }],
+  ]) {
+    await withRecordingServer(
+      (request) => signer.answer(request, options),
+      async (apiBaseUrl) => {
+        const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+        const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+        assert.equal(result.valid, false, label);
+        assert.equal(result.code, "session_expired", label);
+        assert.ok(result.error instanceof AuthForgeError, label);
+        assert.equal(result.sessionToken, undefined, label);
+        assert.deepEqual(failures, [], label);
+        assert.equal(client.isAuthenticated(), false, label);
+      },
+    );
+  }
+  // One second of lifetime is a session.
+  await withRecordingServer(
+    (request) => signer.answer(request, { lifetime: 1 }),
+    async (apiBaseUrl) => {
+      const { client } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal((await client.validateLicense(CLOCK_LICENSE_KEY)).valid, true);
+    },
+  );
+});
+
+// FIX-10 (AuthForge issue #221): a refusal the server signed is never a
+// session, whatever the unsigned status beside it says.
+test("a signed refusal whose unsigned status was changed to success is refused by login and validateLicense", async () => {
+  const signer = sessionSigner();
+  // The second case is the one that logged in with the C++ SDK: the license
+  // key is the text sessionToken and the device ID has the form of a session
+  // token with an expiry of its own.
+  const tokenShaped = `${Buffer.from(JSON.stringify({ exp: 4102444800 }), "utf8").toString("base64url")}.x`;
+  for (const [label, licenseKey, hwidOverride, outer] of [
+    ["status changed", CLOCK_LICENSE_KEY, "clock-hwid", { status: "success" }],
+    ["status changed, error removed", CLOCK_LICENSE_KEY, "clock-hwid", { status: "success", error: undefined }],
+    ["key sessionToken", "sessionToken", tokenShaped, { status: "success" }],
+    ["key expiresIn", "expiresIn", "4102444800", { status: "success" }],
+  ]) {
+    await withRecordingServer(
+      (request) => signer.refusal(request, { outer }),
+      async (apiBaseUrl, requests) => {
+        const { client, failures } = clockClient(apiBaseUrl, signer.publicKey, { hwidOverride });
+        const result = await client.validateLicense(licenseKey);
+        assert.equal(result.valid, false, label);
+        assert.equal(result.code, "unexpected_response", label);
+        assert.equal(result.sessionToken, undefined, label);
+        assert.equal(await client.login(licenseKey), false, label);
+        assert.deepEqual(failures, [["login_failed", "unexpected_response"]], label);
+        assert.equal(client.getLastFailure().error.transient, true, label);
+        assert.equal(client.isAuthenticated(), false, label);
+        assert.equal(client.getSessionKind(), null, label);
+        assert.equal(client.getSessionData(), null, label);
+        assert.equal(client._sessionToken, null, label);
+        assert.deepEqual(paths(requests), ["/auth/validate", "/auth/validate"], label);
+        assert.equal(requests[0].body.licenseKey, licenseKey, label);
+        assert.equal(requests[0].body.hwid, hwidOverride, label);
+      },
+    );
+  }
+});
+
+test("a check-in or a renewal answered with a signed refusal as a success keeps the session it has", async () => {
+  for (const [label, refusedPath] of [
+    ["check-in", "/auth/heartbeat"],
+    ["renewal", "/auth/renew"],
+  ]) {
+    const signer = sessionSigner();
+    await withRecordingServer(
+      (request) => {
+        if (request.path === "/auth/validate") return signer.answer(request);
+        if (request.path === refusedPath) {
+          return signer.refusal(request, { licenseKey: CLOCK_LICENSE_KEY, outer: { status: "success" } });
+        }
+        // The check-in before the renewal.
+        return [401, { status: "failed", error: "session_expired" }];
+      },
+      async (apiBaseUrl, requests) => {
+        const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true, label);
+        const sessionToken = client._sessionToken;
+        const sessionData = client.getSessionData();
+        advance(60);
+        await client._heartbeatTick();
+        assert.equal(paths(requests).at(-1), refusedPath, label);
+        assert.deepEqual(failures, [["heartbeat_failed", "unexpected_response"]], label);
+        assert.equal(client.getLastFailure().error.transient, true, label);
+        assert.equal(client.isAuthenticated(), true, label);
+        assert.equal(client._sessionToken, sessionToken, label);
+        assert.deepEqual(client.getSessionData(), sessionData, label);
+      },
+    );
+  }
 });
 
 test("a license that expires before the session shortens it", async () => {
