@@ -3704,6 +3704,324 @@ test("an appVersion that is not a string is refused at construction", () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Messages and the minimum version (P1-22b)
+// ---------------------------------------------------------------------------
+
+/** What getAppMessages() returns, in the shape of the shared vectors. */
+const messagesAsSent = (messages) =>
+  messages.map((message) => Object.fromEntries(Object.entries(message).filter(([, v]) => v !== null && v !== false)));
+
+/** Run `fn` with console.warn collected; resolves with the lines. */
+async function collectWarnings(fn) {
+  const lines = [];
+  const original = console.warn;
+  console.warn = (line) => lines.push(line);
+  try {
+    await fn();
+  } finally {
+    console.warn = original;
+  }
+  return lines;
+}
+
+async function withTempDir(fn) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "authforge-messages-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function messageVectors() {
+  const vectors = JSON.parse(await readFile(path.join(here, "app_messages_vectors.json"), "utf8"));
+  const serverNow = Date.parse(vectors.serverNow) / 1000;
+  /** A client on the vectors' clock whose requests are answered with `answers`, in order. */
+  const make = (answers, overrides = {}) => {
+    const { client, clocks } = clockClient("http://127.0.0.1:9", vectors.publicKey, {
+      appId: "test-app",
+      appSecret: null,
+      hwidOverride: "testhwid",
+      onlineHeartbeat: true,
+      ...overrides,
+    });
+    clocks.wall = serverNow;
+    client._generateNonce = () => "0123456789abcdeffedcba9876543210";
+    client._postJson = async () => answers.shift();
+    return { client, clocks };
+  };
+  return { vectors, make, byId: (id) => vectors.cases.find((c) => c.id === id) };
+}
+
+test("app message vectors: every case", async (t) => {
+  const { vectors, make, byId } = await messageVectors();
+  const login = byId("validate_with_messages_and_versions");
+  const key = "TEST-KEY0-0000-0001";
+  assert.equal(vectors.cases.length, 10);
+  for (const c of vectors.cases) {
+    await t.test(c.id, async () => {
+      const received = [];
+      const { client, clocks } = make(c.surface === "check-in" ? [login.response, c.response] : [c.response], {
+        onMessage: (message) => received.push(message.id),
+      });
+      if (c.surface === "offline-file") {
+        assert.equal(client.loginFromFile(c.file), true);
+      } else {
+        assert.equal(await client.login(key), c.shouldVerify);
+        if (c.surface === "check-in") {
+          assert.equal(client.getAppMessages().length, 2);
+          await client._heartbeatTick();
+          assert.equal(client.isAuthenticated(), true);
+        }
+      }
+      if (!c.shouldVerify) {
+        assert.deepEqual([client.getAppMessages(), received, client.getMinAppVersion()], [[], [], null]);
+        return;
+      }
+      if (c.clientNow) clocks.wall = Date.parse(c.clientNow) / 1000;
+      const { appMessages, minAppVersion, latestAppVersion, currentIds } = c.expect;
+      assert.deepEqual(
+        messagesAsSent(client.getAppMessages()),
+        appMessages.filter(({ id }) => currentIds?.includes(id) ?? true),
+      );
+      assert.equal(client.getMinAppVersion(), minAppVersion);
+      assert.equal(client.getLatestAppVersion(), latestAppVersion);
+    });
+  }
+});
+
+test("app message vectors: versions and the update required flag", async () => {
+  const { vectors, make, byId } = await messageVectors();
+  const { response } = byId("validate_with_messages_and_versions");
+  const required = async (minimum, appVersion) => {
+    const { client } = make([]);
+    client._sessionData = { minAppVersion: minimum };
+    client.appVersion = appVersion;
+    return client.isUpdateRequired();
+  };
+  for (const version of vectors.versions.valid) assert.equal(await required(version, version), false, version);
+  for (const version of vectors.versions.invalid) assert.equal(await required("1", version), null, version);
+  for (const [left, right, expected] of vectors.versions.compare) {
+    assert.equal(await required(right, left), expected < 0, `${left} below ${right}`);
+    assert.equal(await required(left, right), expected > 0, `${right} below ${left}`);
+  }
+  // The case's latest version is 2.4.0.
+  const available = [true, true, true, false, true, false, null, null];
+  for (const [index, [appVersion, expected]] of vectors.versions.updateRequiredAtMin_2_1_0.entries()) {
+    const { client } = make([response], { appVersion });
+    assert.equal(client.isUpdateRequired(), null);
+    assert.equal(client.isUpdateAvailable(), null);
+    assert.equal(await client.login("TEST-KEY0-0000-0001"), true);
+    assert.equal(client.isUpdateRequired(), expected, appVersion);
+    assert.equal(client.isUpdateAvailable(), available[index], appVersion);
+    // Only reported: the session goes on.
+    assert.equal(client.isAuthenticated(), true);
+    assert.equal(client.getLastFailure(), null);
+  }
+});
+
+const ONCE = { id: "msg_1", title: "Once", body: "b", severity: "warning", showOnce: true };
+const EACH = { id: "msg_2", title: "Each start", body: "", severity: "info" };
+
+/**
+ * A server whose signed answers carry `state.fields`, and `start()`, which
+ * makes a client as a start of the app does.
+ */
+async function withMessageServer(fn) {
+  const signer = sessionSigner();
+  const state = { fields: {}, issuedAt: CLOCK_START, expired: false, received: [] };
+  await withRecordingServer(
+    (request) =>
+      state.expired && request.path === "/auth/heartbeat"
+        ? [401, { status: "failed", error: "session_expired" }]
+        : signer.answer(request, { issuedAt: state.issuedAt, edit: (payload) => ({ ...payload, ...state.fields }) }),
+    async (url, requests) => {
+      const start = (overrides = {}) =>
+        clockClient(url, signer.publicKey, {
+          onlineHeartbeat: true,
+          onMessage: ({ id }) => state.received.push(id),
+          ...overrides,
+        });
+      await fn({ state, start, requests });
+    },
+  );
+}
+
+test("a show-once message is delivered once across restarts, the others once per start", async () => {
+  await withTempDir((dir) =>
+    withMessageServer(async ({ state, start }) => {
+      const messageStatePath = path.join(dir, "new folder", "messages.json");
+      state.fields = { appMessages: [ONCE, EACH] };
+      for (let i = 0; i < 3; i += 1) {
+        const { client } = start({ messageStatePath });
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        await client._heartbeatTick();
+        await client._heartbeatTick();
+        // The getter lists what is current, delivered or not.
+        assert.deepEqual(client.getAppMessages().map((m) => m.id), ["msg_1", "msg_2"]);
+      }
+      assert.deepEqual(state.received, ["msg_1", "msg_2", "msg_2", "msg_2"]);
+      assert.deepEqual(JSON.parse(await readFile(messageStatePath, "utf8")), { shownMessages: ["msg_1"] });
+      assert.deepEqual(await readdir(path.dirname(messageStatePath)), ["messages.json"]);
+    }),
+  );
+});
+
+test("without messageStatePath a show-once message comes once per start; without a callback no file is written", async () => {
+  await withTempDir((dir) =>
+    withMessageServer(async ({ state, start }) => {
+      state.fields = { appMessages: [ONCE] };
+      for (let i = 0; i < 2; i += 1) {
+        const { client } = start();
+        assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+        await client._heartbeatTick();
+      }
+      assert.deepEqual(state.received, ["msg_1", "msg_1"]);
+      const { client } = start({ messageStatePath: path.join(dir, "messages.json"), onMessage: undefined });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.deepEqual(await readdir(dir), []);
+    }),
+  );
+});
+
+test("a check-in and a renewal deliver new messages and drop removed ones", async () => {
+  await withMessageServer(async ({ state, start, requests }) => {
+    const { client, advance } = start();
+    assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+    assert.deepEqual(client.getAppMessages(), []);
+    state.fields = { appMessages: [EACH], minAppVersion: "2.0", latestAppVersion: "3" };
+    await client._heartbeatTick();
+    assert.deepEqual([client.getMinAppVersion(), client.getLatestAppVersion()], ["2.0", "3"]);
+    // Edited: the getter has the new text, and it is not delivered again.
+    state.fields = { appMessages: [{ ...EACH, title: "Edited" }] };
+    await client._heartbeatTick();
+    assert.deepEqual(client.getAppMessages().map((m) => m.title), ["Edited"]);
+    state.fields = {};
+    await client._heartbeatTick();
+    assert.deepEqual([client.getAppMessages(), client.getMinAppVersion()], [[], null]);
+    assert.deepEqual(state.received, ["msg_2"]);
+    state.fields = { appMessages: [ONCE] };
+    state.expired = true;
+    advance(3601);
+    state.issuedAt += 3601;
+    await client._heartbeatTick();
+    assert.equal(paths(requests).at(-1), "/auth/renew");
+    assert.deepEqual(state.received, ["msg_2", "msg_1"]);
+  });
+});
+
+test("onMessage may log out, and one that throws or rejects is reported and comes again", async () => {
+  await withTempDir((dir) =>
+    withMessageServer(async ({ state, start }) => {
+      const messageStatePath = path.join(dir, "messages.json");
+      state.fields = { appMessages: [ONCE, EACH] };
+      const throwing = (message) => {
+        state.received.push(message.id);
+        throw new Error("no window yet");
+      };
+      for (const onMessage of [throwing, async (message) => throwing(message)]) {
+        const { client, failures } = start({ messageStatePath, onMessage, exitOnFailure: true });
+        const lines = await collectWarnings(async () => {
+          assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+          await client._heartbeatTick();
+        });
+        assert.deepEqual(lines, Array(2).fill("AuthForge: onMessage threw no window yet"));
+        assert.deepEqual(failures, []);
+      }
+      assert.deepEqual(state.received, ["msg_1", "msg_2", "msg_1", "msg_2"]);
+      assert.deepEqual(await readdir(dir), []);
+
+      const seen = [];
+      const { client } = start({
+        messageStatePath,
+        onMessage: async (message) => {
+          seen.push([message.id, client.isAuthenticated(), client.getAppMessages().length]);
+          client.logout();
+        },
+      });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      assert.deepEqual(seen, [["msg_1", true, 2], ["msg_2", false, 0]]);
+      assert.equal(client.isUpdateRequired(), null);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(JSON.parse(await readFile(messageStatePath, "utf8")), { shownMessages: ["msg_1"] });
+    }),
+  );
+});
+
+test("a file that is not the SDK's is never overwritten, and the state file is bounded", async () => {
+  await withTempDir((dir) =>
+    withMessageServer(async ({ state, start }) => {
+      const messageStatePath = path.join(dir, "messages.json");
+      state.fields = { appMessages: [ONCE, { ...ONCE, id: "msg_3" }] };
+      const login = async () => {
+        state.received = [];
+        const lines = await collectWarnings(async () => {
+          assert.equal(await start({ messageStatePath }).client.login(CLOCK_LICENSE_KEY), true);
+        });
+        return lines;
+      };
+      for (const content of ['{"theme":"dark"}', "[1]", "null", "not json", '{"shownMessages":"msg_1"}']) {
+        await writeFile(messageStatePath, content);
+        const lines = await login();
+        assert.deepEqual(state.received, ["msg_1", "msg_3"], content);
+        assert.equal(await readFile(messageStatePath, "utf8"), content);
+        assert.equal(lines.length, 1);
+        assert.match(lines[0], /cannot use the message state file/);
+      }
+      const old = Array.from({ length: 500 }, (_, i) => `old_${i}`);
+      await writeFile(messageStatePath, JSON.stringify({ shownMessages: old }));
+      assert.deepEqual(await login(), []);
+      assert.deepEqual(JSON.parse(await readFile(messageStatePath, "utf8")).shownMessages, [...old.slice(2), "msg_1", "msg_3"]);
+      await writeFile(messageStatePath, "");
+      assert.deepEqual(await login(), []);
+      assert.deepEqual(JSON.parse(await readFile(messageStatePath, "utf8")), { shownMessages: ["msg_1", "msg_3"] });
+    }),
+  );
+});
+
+test("a message's end is judged by the server's time, and odd entries are left out", async () => {
+  await withMessageServer(async ({ state, start }) => {
+    const at = (seconds) => new Date((CLOCK_START + seconds) * 1000).toISOString();
+    state.fields = { appMessages: [{ ...EACH, endsAt: at(600) }] };
+    const { client, clocks } = start({ appVersion: "1" });
+    // A local clock three years ahead does not hide the message.
+    clocks.wall += 3 * 365 * 86400;
+    assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+    assert.deepEqual(state.received, ["msg_2"]);
+    clocks.mono += 599;
+    assert.equal(client.getAppMessages().length, 1);
+    clocks.mono += 1;
+    assert.deepEqual(client.getAppMessages(), []);
+
+    state.fields = {
+      appMessages: [
+        "text", null, { id: "msg_x" }, { id: "", title: "t" }, { title: "t" }, { id: 5, title: "t" },
+        { id: "msg_a", title: "t", link: "javascript:alert(1)", showOnce: "yes", endsAt: "soon", body: 7 },
+      ],
+      minAppVersion: "2.x",
+      latestAppVersion: 3,
+    };
+    await client._heartbeatTick();
+    assert.deepEqual(client.getAppMessages(), [
+      { id: "msg_a", title: "t", body: "", severity: "info", link: null, showOnce: false, endsAt: "soon" },
+    ]);
+    assert.deepEqual([client.getMinAppVersion(), client.getLatestAppVersion(), client.isUpdateRequired()], [null, null, false]);
+  });
+});
+
+test("validateLicense delivers no message, and the message options are checked at construction", async () => {
+  await withMessageServer(async ({ state, start }) => {
+    state.fields = { appMessages: [EACH] };
+    const { client } = start();
+    assert.equal((await client.validateLicense(CLOCK_LICENSE_KEY)).valid, true);
+    assert.deepEqual([state.received, client.getAppMessages()], [[], []]);
+    for (const options of [{ onMessage: "log" }, { messageStatePath: "" }, { messageStatePath: 5 }]) {
+      assert.throws(() => start(options), /^Error: (onMessage|messageStatePath) must be a/);
+    }
+  });
+});
+
 test("app_secret_required is a known, definitive code", () => {
   assert.ok(knownServerErrors.includes("app_secret_required"));
   assert.ok(definitiveErrorCodes.includes("app_secret_required"));

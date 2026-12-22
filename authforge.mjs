@@ -1,6 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -221,6 +232,107 @@ function checkApiBaseUrl(apiBaseUrl) {
 function updatesUntilFrom(payload) {
   const value = payload?.updatesUntil;
   return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/**
+ * The `appMessages` of a signed payload, in the order the server sent them. An
+ * answer without the field has none. An entry without an id or a title is left
+ * out, and so is a link that is not `https://`.
+ */
+function appMessagesFrom(payload) {
+  const entries = Array.isArray(payload?.appMessages) ? payload.appMessages : [];
+  const text = (value) => (typeof value === "string" && value !== "" ? value : null);
+  return entries
+    .filter((entry) => text(entry?.id) !== null && text(entry.title) !== null)
+    .map((entry) => ({
+      id: entry.id,
+      title: entry.title,
+      body: text(entry.body) ?? "",
+      severity: text(entry.severity) ?? "info",
+      link: text(entry.link)?.startsWith("https://") ? entry.link : null,
+      showOnce: entry.showOnce === true,
+      endsAt: text(entry.endsAt),
+    }));
+}
+
+/**
+ * An app version as four numbers, or `null` when it is not one to four whole
+ * numbers of at most nine digits joined by dots. A missing part counts as 0,
+ * so `2.4` equals `2.4.0`.
+ */
+function versionNumbers(value) {
+  if (typeof value !== "string" || !/^[0-9]{1,9}(?:\.[0-9]{1,9}){0,3}$/.test(value)) {
+    return null;
+  }
+  const numbers = value.split(".").map(Number);
+  return [0, 1, 2, 3].map((index) => numbers[index] ?? 0);
+}
+
+/** Below 0 when `left` is the older of two results of `versionNumbers()`, 0 when they are equal. */
+function compareVersionNumbers(left, right) {
+  const index = left.findIndex((number, i) => number !== right[i]);
+  return index === -1 ? 0 : left[index] - right[index];
+}
+
+/** `minAppVersion` or `latestAppVersion` of a signed payload; `null` without one that is a version. */
+function signedAppVersion(payload, field) {
+  const value = payload?.[field];
+  return versionNumbers(value) === null ? null : value;
+}
+
+/** How many delivered show-once messages the state file remembers. */
+const MESSAGE_STATE_LIMIT = 500;
+
+/**
+ * The ids in the message state file; none when there is no file yet. Throws
+ * when it cannot be read or is not a file the SDK wrote, so that another file
+ * is never overwritten.
+ */
+function readMessageState(filePath) {
+  let content;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+  if (content.trim() === "") {
+    return [];
+  }
+  const shown = JSON.parse(content)?.shownMessages;
+  if (!Array.isArray(shown)) {
+    throw new Error("not an AuthForge message state file");
+  }
+  return shown.filter((entry) => typeof entry === "string");
+}
+
+/**
+ * Add an id to the message state file. It is read again first, because
+ * another client or another copy of the app may have written to it, and
+ * replaced with one rename. Synchronous, so that a program that exits right
+ * after its login has remembered what it showed.
+ */
+function recordShownMessage(filePath, id) {
+  const shown = readMessageState(filePath).filter((entry) => entry !== id);
+  const text = `${JSON.stringify({ shownMessages: [...shown, id].slice(-MESSAGE_STATE_LIMIT) })}\n`;
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.${basename(filePath)}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    const descriptor = openSync(tmpPath, "wx");
+    try {
+      writeSync(descriptor, text);
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
 }
 
 /**
@@ -787,6 +899,8 @@ export class AuthForgeClient {
     let autoRenew = true;
     let exitOnFailure = false;
     let appVersion = null;
+    let onMessage = null;
+    let messageStatePath = null;
     if (appId && typeof appId === "object" && !Array.isArray(appId)) {
       const options = appId;
       appId = options.appId;
@@ -803,6 +917,8 @@ export class AuthForgeClient {
       autoRenew = options.autoRenew ?? true;
       exitOnFailure = options.exitOnFailure ?? false;
       appVersion = options.appVersion ?? null;
+      onMessage = options.onMessage ?? null;
+      messageStatePath = options.messageStatePath ?? null;
     }
 
     if (!appId || typeof appId !== "string") {
@@ -843,6 +959,12 @@ export class AuthForgeClient {
     if (appVersion !== null && typeof appVersion !== "string") {
       throw new Error("appVersion must be a string or omitted");
     }
+    if (onMessage !== null && typeof onMessage !== "function") {
+      throw new Error("onMessage must be a function or omitted");
+    }
+    if (messageStatePath !== null && (typeof messageStatePath !== "string" || messageStatePath === "")) {
+      throw new Error("messageStatePath must be a non-empty string or omitted");
+    }
 
     this.appId = appId;
     this.appSecret = appSecret;
@@ -869,6 +991,12 @@ export class AuthForgeClient {
     // `appVersion` with a login, validateLicense(), a renewal and
     // activateOffline(); the server records it and decides nothing from it.
     this.appVersion = appVersion?.trim() || null;
+    // Called with each new message of the app's owner; see _deliverMessages().
+    this.onMessage = onMessage;
+    // Where delivered show-once messages are remembered, or null.
+    this.messageStatePath = messageStatePath;
+    this._deliveredMessageIds = new Set();
+    this._messageStateWarned = false;
     // Renew a session that has lapsed (POST /auth/renew), and in the default
     // mode refresh one that is near its end with a check-in. Off = 2.0.1.
     this.autoRenew = Boolean(autoRenew);
@@ -985,6 +1113,87 @@ export class AuthForgeClient {
     return end - issued;
   }
 
+  /**
+   * The time to judge a message's end by, in Unix seconds. For an online
+   * session it is the signed time of the latest answer plus the time since it
+   * arrived, so a local clock that is wrong does not matter. An offline file
+   * has only the local clock, as its own expiry has.
+   */
+  _serverNow() {
+    if (this._sessionKind === "online" && this._sessionLifetime !== null) {
+      const signedAt = unixSecondsFrom(this._sessionData?.timestamp);
+      if (signedAt !== null) {
+        return signedAt + (this._sessionLifetime - this._sessionSecondsLeft());
+      }
+    }
+    return this._wallClock();
+  }
+
+  /**
+   * Hand each message this client has not delivered yet to `onMessage`. Runs
+   * after a login, a renewal, a check-in or an offline file was accepted.
+   *
+   * A message is delivered once per client, by its id, so an edited one is
+   * not delivered again. A show-once message is also skipped when the state
+   * file has its id, and its id is written there once the callback has
+   * returned (or the promise it returned has resolved, which nothing waits
+   * for): one whose callback threw comes again at the next start.
+   */
+  _deliverMessages() {
+    if (this.onMessage === null) {
+      return;
+    }
+    const pending = this.getAppMessages().filter(({ id }) => !this._deliveredMessageIds.has(id));
+    for (const { id } of pending) {
+      this._deliveredMessageIds.add(id);
+    }
+    for (const message of pending) {
+      const { id } = message;
+      let remember = message.showOnce && this.messageStatePath !== null;
+      if (remember) {
+        try {
+          if (readMessageState(this.messageStatePath).includes(id)) {
+            continue;
+          }
+        } catch (error) {
+          this._warnMessageState(error);
+          remember = false;
+        }
+      }
+      const shown = () => {
+        if (remember) {
+          try {
+            recordShownMessage(this.messageStatePath, id);
+          } catch (error) {
+            this._warnMessageState(error);
+          }
+        }
+      };
+      const failed = (error) => console.warn(`AuthForge: onMessage threw ${error instanceof Error ? error.message : String(error)}`);
+      try {
+        const result = this.onMessage(message);
+        if (typeof result?.then === "function") {
+          Promise.resolve(result).then(shown, failed);
+        } else {
+          shown();
+        }
+      } catch (error) {
+        failed(error);
+      }
+    }
+  }
+
+  /** Say once that show-once messages cannot be remembered. */
+  _warnMessageState(error) {
+    if (this._messageStateWarned) {
+      return;
+    }
+    this._messageStateWarned = true;
+    console.warn(
+      `AuthForge: cannot use the message state file ${this.messageStatePath} (${error?.message ?? error}); show-once messages are shown again at the next start`,
+    );
+  }
+
   /** `"online"`, `"offline"` or `null` when not authenticated. */
   getSessionKind() {
     return this._sessionKind;
@@ -1080,6 +1289,7 @@ export class AuthForgeClient {
       return false;
     }
     this._applyOfflineLicense(result);
+    this._deliverMessages();
     return true;
   }
 
@@ -1190,6 +1400,7 @@ export class AuthForgeClient {
       }
     }
     this._applyOfflineLicense(result);
+    this._deliverMessages();
     return true;
   }
 
@@ -1274,11 +1485,12 @@ export class AuthForgeClient {
       await this._validateAndStore(licenseKey);
       this._lastFailure = null;
       this._startHeartbeatOnce();
-      return true;
     } catch (error) {
       this._reportFailure("login_failed", error);
       return false;
     }
+    this._deliverMessages();
+    return true;
   }
 
   async selfBan(options = {}) {
@@ -1409,6 +1621,61 @@ export class AuthForgeClient {
     return updatesUntilFrom(this._sessionData) ?? null;
   }
 
+  /**
+   * The current messages of the app's owner, in the dashboard's order; empty
+   * when there are none or the client holds no session. From the latest
+   * signed payload (login, renewal, check-in or offline file). A message is
+   * left out once its `endsAt` has passed. All current ones are listed, also
+   * those `onMessage` has already received. The texts are plain text.
+   */
+  getAppMessages() {
+    const now = this._serverNow();
+    return appMessagesFrom(this._sessionData).filter(({ endsAt }) => {
+      const ends = unixSecondsFrom(endsAt);
+      return ends === null || now < ends;
+    });
+  }
+
+  /** The oldest version of the app its owner still supports, or `null`. */
+  getMinAppVersion() {
+    return signedAppVersion(this._sessionData, "minAppVersion");
+  }
+
+  /** The newest version of the app, as its owner set it, or `null`. */
+  getLatestAppVersion() {
+    return signedAppVersion(this._sessionData, "latestAppVersion");
+  }
+
+  /**
+   * Whether `appVersion` is below the minimum version: `false` also when no
+   * minimum is set, `null` when the SDK cannot tell (no session, or there is
+   * a minimum but `appVersion` was not given or is not one to four whole
+   * numbers joined by dots). Only reported: the session goes on either way.
+   */
+  isUpdateRequired() {
+    return this._isOlderThan(this.getMinAppVersion());
+  }
+
+  /**
+   * Whether `appVersion` is below the newest version: `false` also when none
+   * is set, `null` as for `isUpdateRequired()`.
+   */
+  isUpdateAvailable() {
+    return this._isOlderThan(this.getLatestAppVersion());
+  }
+
+  _isOlderThan(version) {
+    if (this._sessionData === null) {
+      return null;
+    }
+    const signed = versionNumbers(version);
+    if (signed === null) {
+      return false;
+    }
+    const own = versionNumbers(this.appVersion);
+    return own === null ? null : compareVersionNumbers(own, signed) < 0;
+  }
+
   getAppVariables() {
     return this._appVariables ? { ...this._appVariables } : null;
   }
@@ -1465,7 +1732,11 @@ export class AuthForgeClient {
     } finally {
       this._heartbeatInFlight = false;
     }
-    if (failure === null || generation !== this._sessionGeneration) {
+    if (generation !== this._sessionGeneration) {
+      return;
+    }
+    if (failure === null) {
+      this._deliverMessages();
       return;
     }
     if (failure.fatal) {

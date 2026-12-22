@@ -116,6 +116,8 @@ This default configuration activates online once and then runs on the signed ses
 | `ttlSeconds` | `number \| null` | no | `null` (server default: 86400) | Requested grace period duration (session TTL) in seconds. Server clamps to `[3600, 604800]` (1h to 7d) and preserves the lifetime across check-in refreshes. |
 | `hwidOverride` | `string \| null` | no | `null` | Optional custom HWID/subject string. When set to a non-empty value (for example `tg:123456789`), the SDK sends it instead of generating a machine fingerprint. |
 | `appVersion` | `string \| null` | no | `null` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validateLicense()`, a renewal and `activateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
+| `onMessage` | `(message: AppMessage) => void \| null` | no | `null` | Receives each new message you wrote to your users in the dashboard. Also called from the background check |
+| `messageStatePath` | `string \| null` | no | `null` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -156,6 +158,9 @@ The client exposes `onlineHeartbeat` (boolean, the effective policy) and keeps a
 | `isAuthenticated()` | `boolean` | Whether the session is valid now: an online session whose signed lifetime has not run out (local clocks), or an offline file before its `expiresAt`. A pure query |
 | `getSessionData()` | `Record<string, unknown> \| null` | Decoded signed payload map |
 | `getUpdatesUntil()` | `string \| null` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `null` when the license has none. The SDK decides nothing from it |
+| `getAppMessages()` | `AppMessage[]` | The current messages of the app's owner, in the dashboard's order, delivered ones included |
+| `getMinAppVersion()`, `getLatestAppVersion()` | `string \| null` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `isUpdateRequired()`, `isUpdateAvailable()` | `boolean \| null` | Whether `appVersion` is older than the minimum and than the newest version; `null` when the SDK cannot tell. Only reported |
 | `getAppVariables()` | `Record<string, unknown> \| null` | App-scoped variables (from login or the last renewal) |
 | `getLicenseVariables()` | `Record<string, unknown> \| null` | License-scoped variables (from login or the last renewal) |
 
@@ -200,6 +205,24 @@ if (updatesUntil !== null && Date.parse(BUILD_DATE) > Date.parse(updatesUntil)) 
 ```
 
 `null` means the license has no window (do not treat it as ended). `validateLicense()` returns the same value as `updatesUntil` on a successful result.
+
+### Remote messages and the minimum version (only when asked)
+
+The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
+
+```js
+const client = new AuthForgeClient({
+  // ...
+  appVersion: APP_VERSION,
+  onMessage: (message) => showNotice(message.title, message.body), // plain text: textContent, never innerHTML
+  messageStatePath: stateFile,
+});
+if ((await client.login(licenseKey)) && client.isUpdateRequired()) {
+  showNotice("Update needed", `Version ${client.getMinAppVersion()} or newer is supported.`);
+}
+```
+
+`onMessage` gets each message once per client, before the login call returns or from a background check. `messageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `getAppMessages()` lists all current ones. `isUpdateRequired()` is `null` when the SDK cannot tell (no session, or `appVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 
@@ -292,6 +315,8 @@ const onFailure = (reason, error) => {
 
 ## Do NOT
 
+- Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
+- Do not end the app because of `isUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it - leave `appSecret` out; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it - use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it - it is definitive: the app requires its app secret and the client has none; pass `appSecret`, or the app owner stops requiring it in the dashboard

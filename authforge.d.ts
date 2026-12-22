@@ -102,9 +102,53 @@ export interface AuthForgeClientOptions {
    * characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with
    * a letter or a digit; the server ignores a value of another form. Omitted,
    * nothing is sent.
+   *
+   * `isUpdateRequired()` compares it with the minimum version, for which it
+   * has to be one to four whole numbers joined by dots.
    */
   appVersion?: string | null;
+  /**
+   * Called with each new message of the app's owner: on `login()`,
+   * `loginFromFile()` and `activateOffline()` before they return, and after a
+   * background check that brought one. Each message once per client, by its
+   * id. A `showOnce` message is delivered once across restarts when
+   * `messageStatePath` is set, and once per start without it.
+   *
+   * Return soon. An error it throws (or a promise it returns that rejects) is
+   * written to stderr as one line; nothing else happens, except that a
+   * `showOnce` message is then delivered again at the next start. `title` and
+   * `body` are plain text: never render them as HTML or Markdown.
+   */
+  onMessage?: ((message: AppMessage) => void | Promise<void>) | null;
+  /**
+   * A file in which the SDK remembers which `showOnce` messages `onMessage`
+   * has received. Choose a place your app may write to and keeps between
+   * starts, for example in its per-user data folder. The SDK creates the file
+   * and its folder when the first such message is delivered; it holds the
+   * ids of the messages and nothing else. A file the SDK did not write is
+   * never overwritten. Omitted, the SDK writes no file.
+   */
+  messageStatePath?: string | null;
 }
+
+/**
+ * A message the app's owner wrote in the AuthForge dashboard, as the server
+ * signed it. `title` and `body` are plain text, whatever they look like: show
+ * them as text and never render them as HTML or Markdown.
+ */
+export type AppMessage = {
+  id: string;
+  title: string;
+  /** May be empty, and may contain line breaks (`\n`). */
+  body: string;
+  severity: "info" | "warning" | "critical" | (string & {});
+  /** An `https://` address, or `null`. */
+  link: string | null;
+  /** The owner wants it shown once on each machine. See `messageStatePath`. */
+  showOnce: boolean;
+  /** When it stops being current (ISO 8601), or `null`. */
+  endsAt: string | null;
+};
 
 export type ValidateLicenseSuccess = {
   valid: true;
@@ -414,6 +458,8 @@ export declare class AuthForgeClient {
   readonly exitOnFailure: boolean;
   /** The app's own version as given in the options, or `null`. */
   readonly appVersion: string | null;
+  readonly onMessage: ((message: AppMessage) => void | Promise<void>) | null;
+  readonly messageStatePath: string | null;
 
   login(licenseKey: string): Promise<boolean>;
   /**
@@ -517,6 +563,33 @@ export declare class AuthForgeClient {
    * like any other. Compare it with the date of your build.
    */
   getUpdatesUntil(): string | null;
+  /**
+   * The current messages of the app's owner, in the dashboard's order; empty
+   * when there are none or the client holds no session. From the latest
+   * signed payload: a login, a renewal, a check-in, or the offline file, which
+   * holds the ones that were current when it was made. A message is left out
+   * once its `endsAt` has passed. All current ones are listed, also those
+   * `onMessage` has already received.
+   */
+  getAppMessages(): AppMessage[];
+  /** The oldest version of the app its owner still supports (`"2.1.0"`), or `null`. */
+  getMinAppVersion(): string | null;
+  /** The newest version of the app, as its owner set it, or `null`. */
+  getLatestAppVersion(): string | null;
+  /**
+   * Whether this copy of the app is older than the minimum version. `false`
+   * also when no minimum is set. `null` when the SDK cannot tell: there is no
+   * session, or there is a minimum but `appVersion` was not given or cannot
+   * be compared (`2.4.1` can, `2.4.1-beta` cannot). The SDK only reports it:
+   * the session goes on, and what to show or block is up to the app.
+   */
+  isUpdateRequired(): boolean | null;
+  /**
+   * Whether this copy of the app is older than `getLatestAppVersion()`.
+   * `false` also when no latest version is set, and `null` as for
+   * `isUpdateRequired()`.
+   */
+  isUpdateAvailable(): boolean | null;
   /** App variables from the last login or renewal (or offline file); kept across check-ins. */
   getAppVariables(): VariableMap | null;
   /** License variables from the last login or renewal (or offline file); kept across check-ins. */
