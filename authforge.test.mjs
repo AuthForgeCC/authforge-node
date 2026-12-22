@@ -3767,6 +3767,10 @@ test("app message vectors: every case", async (t) => {
       });
       if (c.surface === "offline-file") {
         assert.equal(client.loginFromFile(c.file), true);
+        const activated = [];
+        const second = make([{ status: "success", file: c.file }], { onMessage: ({ id }) => activated.push(id) });
+        assert.equal(await second.client.activateOffline(key), true);
+        assert.deepEqual(activated, received);
       } else {
         assert.equal(await client.login(key), c.shouldVerify);
         if (c.surface === "check-in") {
@@ -3781,6 +3785,8 @@ test("app message vectors: every case", async (t) => {
       }
       if (c.clientNow) clocks.wall = Date.parse(c.clientNow) / 1000;
       const { appMessages, minAppVersion, latestAppVersion, currentIds } = c.expect;
+      const delivered = c.surface === "check-in" ? login.expect.appMessages : appMessages;
+      assert.deepEqual(received, delivered.map(({ id }) => id));
       assert.deepEqual(
         messagesAsSent(client.getAppMessages()),
         appMessages.filter(({ id }) => currentIds?.includes(id) ?? true),
@@ -3788,6 +3794,31 @@ test("app message vectors: every case", async (t) => {
       assert.equal(client.getMinAppVersion(), minAppVersion);
       assert.equal(client.getLatestAppVersion(), latestAppVersion);
     });
+  }
+});
+
+test("a message state file that another copy is writing is tried again", async () => {
+  const { make } = await messageVectors();
+  for (const [errors, tries, code] of [
+    [4, 5, "EPERM"],
+    [5, 5, "EPERM"],
+    [5, 1, "EPERM"], // already reported as unusable
+    [5, 1, undefined], // not a failed file operation
+  ]) {
+    const { client } = make([]);
+    client._messageStateWarned = tries === 1 && code !== undefined;
+    let calls = 0;
+    const action = () => {
+      calls += 1;
+      if (calls <= errors) throw Object.assign(new Error("in use"), { code });
+      return ["msg_1"];
+    };
+    if (errors < tries) {
+      assert.deepEqual(client._tryMessageState(action), ["msg_1"]);
+    } else {
+      assert.throws(() => client._tryMessageState(action), { message: "in use" });
+    }
+    assert.equal(calls, tries);
   }
 });
 

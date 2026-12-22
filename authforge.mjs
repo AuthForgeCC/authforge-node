@@ -309,14 +309,24 @@ function readMessageState(filePath) {
 }
 
 /**
- * Add an id to the message state file. It is read again first, because
- * another client or another copy of the app may have written to it, and
- * replaced with one rename. Synchronous, so that a program that exits right
- * after its login has remembered what it showed.
+ * Add an id to the message state file. It is read again before and after,
+ * because another copy of the app may be writing to it too. Synchronous, so
+ * that a program that exits right after its login has remembered what it
+ * showed.
  */
 function recordShownMessage(filePath, id) {
-  const shown = readMessageState(filePath).filter((entry) => entry !== id);
-  const text = `${JSON.stringify({ shownMessages: [...shown, id].slice(-MESSAGE_STATE_LIMIT) })}\n`;
+  for (let i = 0; i < 3; i += 1) {
+    const shown = readMessageState(filePath);
+    if (shown.includes(id)) {
+      return;
+    }
+    replaceMessageState(filePath, [...shown, id].slice(-MESSAGE_STATE_LIMIT));
+  }
+}
+
+/** Write the message state file with one rename. */
+function replaceMessageState(filePath, shownMessages) {
+  const text = `${JSON.stringify({ shownMessages })}\n`;
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = join(dir, `.${basename(filePath)}.${randomBytes(6).toString("hex")}.tmp`);
@@ -1152,7 +1162,7 @@ export class AuthForgeClient {
       let remember = message.showOnce && this.messageStatePath !== null;
       if (remember) {
         try {
-          if (readMessageState(this.messageStatePath).includes(id)) {
+          if (this._tryMessageState(() => readMessageState(this.messageStatePath)).includes(id)) {
             continue;
           }
         } catch (error) {
@@ -1163,7 +1173,7 @@ export class AuthForgeClient {
       const shown = () => {
         if (remember) {
           try {
-            recordShownMessage(this.messageStatePath, id);
+            this._tryMessageState(() => recordShownMessage(this.messageStatePath, id));
           } catch (error) {
             this._warnMessageState(error);
           }
@@ -1181,6 +1191,25 @@ export class AuthForgeClient {
         failed(error);
       }
     }
+  }
+
+  /**
+   * Read or write the state file. Windows refuses access to a file that
+   * another copy of the app is replacing, so a failure is tried again for a
+   * tenth of a second; no longer once the file was reported unusable.
+   */
+  _tryMessageState(action) {
+    for (let left = this._messageStateWarned ? 0 : 4; left > 0; left -= 1) {
+      try {
+        return action();
+      } catch (error) {
+        if (typeof error?.code !== "string") {
+          throw error; // not a failed file operation
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
+    return action();
   }
 
   /** Say once that show-once messages cannot be remembered. */
