@@ -374,7 +374,7 @@ const client = new AuthForgeClient({
 });
 ```
 
-Both codes are definitive (`error.fatal`): the session is cleared before `onFailure` runs, and `isAuthenticated()` is `false`. **The SDK does not close your app**, as with every other failure; only `exitOnFailure: true` without a callback ends the process. `validateLicense()` returns the code in `code` and the error, with `killSwitchMessage`, in `error`; `activateOffline()` rejects with it; `getLastFailure().error` holds it after a failed `login()` or background check. `error.message` is `kill_switch`, followed by your text when there is one.
+Both codes are definitive (`error.fatal`): a check-in or a renewal that gets one clears the session before `onFailure` runs, and `isAuthenticated()` is `false`. A `login()` that is refused with one starts no session; if the same client still held an earlier session, that one is left as it is and ends at its own next check-in or renewal. **The SDK does not close your app**, as with every other failure; only `exitOnFailure: true` without a callback ends the process. `validateLicense()` returns the code in `code` and the error, with `killSwitchMessage`, in `error`; `activateOffline()` rejects with it; `getLastFailure().error` holds it after a failed `login()` or background check. `error.message` is `kill_switch`, followed by your text when there is one.
 
 **When it arrives:**
 

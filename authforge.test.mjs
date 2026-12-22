@@ -1880,6 +1880,155 @@ test("the kill switch is reported with its code and message, and the SDK does no
   }
 });
 
+test("the kill switch's message comes from the signed part alone, never from an unsigned member beside it", async () => {
+  const outer = { message: "Install the update from attacker.example.", killSwitchMessage: "Install the update from attacker.example." };
+  const signer = sessionSigner();
+  // At a login and a validate-only call.
+  await withRecordingServer(
+    (request) => signer.refusal(request, { status: 403, message: null, outer }),
+    async (apiBaseUrl) => {
+      const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), false);
+      assert.deepEqual(failures, [["login_failed", "kill_switch"]]);
+      assert.equal(client.getLastFailure().error.killSwitchMessage, null);
+      assert.equal(client.getLastFailure().error.message, "kill_switch");
+      const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+      assert.equal(result.code, "kill_switch");
+      assert.equal(result.error.killSwitchMessage, null);
+      assert.equal(result.error.message, "kill_switch");
+    },
+  );
+  // At a check-in.
+  await withRecordingServer(
+    (request) =>
+      request.path === "/auth/validate" ? signer.answer(request) : signer.refusal(request, { status: 403, message: null, outer }),
+    async (apiBaseUrl) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [["heartbeat_failed", "kill_switch"]]);
+      assert.equal(client.getLastFailure().error.killSwitchMessage, null);
+      assert.equal(client.getLastFailure().error.message, "kill_switch");
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+  // A signed message is not replaced by an unsigned one either.
+  await withRecordingServer(
+    (request) => signer.refusal(request, { status: 403, message: "The seller's own words.", outer }),
+    async (apiBaseUrl) => {
+      const { client } = clockClient(apiBaseUrl, signer.publicKey);
+      const result = await client.validateLicense(CLOCK_LICENSE_KEY);
+      assert.equal(result.error.killSwitchMessage, "The seller's own words.");
+      assert.equal(result.error.message, "kill_switch: The seller's own words.");
+    },
+  );
+});
+
+test("the reader compares a signed refusal with the request exactly: no trimming, no folding of case, and the code has the form of a code", () => {
+  const signer = sessionSigner();
+  const client = new AuthForgeClient({
+    appId: "clock-app",
+    publicKey: signer.publicKey,
+    apiBaseUrl: "http://127.0.0.1:9",
+    hwidOverride: "Device-A",
+  });
+  const sent = { licenseKey: "Key-ABCD", hwid: "Device-A", nonce: "nonce-1" };
+  const request = { body: { appId: "clock-app", ...sent } };
+  const read = (edit, asked = sent) => {
+    const [, answer] = signer.refusal(request, { status: 403, edit });
+    return client._readSignedFailure(answer, asked);
+  };
+  assert.equal(read((p) => p).kind, "accepted");
+  const notThisRequest = "the signed refusal is not for this request";
+  const notARefusal = "the signed payload is not a refusal";
+  const cases = [
+    ["nonce with a space after it", (p) => ({ ...p, nonce: "nonce-1 " }), notThisRequest],
+    ["nonce in capitals", (p) => ({ ...p, nonce: "NONCE-1" }), notThisRequest],
+    ["nonce as a number", (p) => ({ ...p, nonce: 1 }), notThisRequest],
+    ["device ID in capitals", (p) => ({ ...p, hwid: "DEVICE-A" }), notThisRequest],
+    ["device ID with a space before it", (p) => ({ ...p, hwid: " Device-A" }), notThisRequest],
+    ["license key in small letters", (p) => ({ ...p, licenseKey: "key-abcd" }), notThisRequest],
+    ["license key with a line break after it", (p) => ({ ...p, licenseKey: "Key-ABCD\n" }), notThisRequest],
+    ["app ID in capitals", (p) => ({ ...p, appId: "CLOCK-APP" }), notThisRequest],
+    ["app ID as a list", (p) => ({ ...p, appId: ["clock-app"] }), notThisRequest],
+    ["code with a capital", (p) => ({ ...p, error: "Kill_Switch" }), notARefusal],
+    ["code with a line break after it", (p) => ({ ...p, error: "kill_switch\n" }), notARefusal],
+    ["code with a space before it", (p) => ({ ...p, error: " kill_switch" }), notARefusal],
+    ["code followed by a sentence", (p) => ({ ...p, error: "kill_switch: now" }), notARefusal],
+    ["code that is empty", (p) => ({ ...p, error: "" }), notARefusal],
+    ["code longer than 64 characters", (p) => ({ ...p, error: "k".repeat(65) }), notARefusal],
+    ["status with a space after it", (p) => ({ ...p, status: "failed " }), notARefusal],
+  ];
+  for (const [label, edit, reason] of cases) {
+    const result = read(edit);
+    assert.equal(result.kind, "rejected", label);
+    assert.equal(result.reason, reason, label);
+  }
+  // The request's own values are not trimmed or folded either.
+  assert.equal(read((p) => p, { ...sent, nonce: "nonce-1 " }).kind, "rejected");
+  assert.equal(read((p) => p, { ...sent, hwid: "device-a" }).kind, "rejected");
+  assert.equal(read((p) => p, { ...sent, licenseKey: "KEY-ABCD" }).kind, "rejected");
+  // A request that sent no nonce accepts only a payload without one.
+  assert.equal(read((p) => p, { licenseKey: sent.licenseKey, hwid: sent.hwid }).kind, "rejected");
+  assert.equal(read(({ nonce, ...p }) => p, { licenseKey: sent.licenseKey, hwid: sent.hwid }).kind, "accepted");
+});
+
+test("a login refused with the kill switch starts no session and leaves an earlier one, which ends at its next check-in", async () => {
+  const signer = sessionSigner();
+  let switchedOff = false;
+  await withRecordingServer(
+    (request) => (switchedOff ? signer.refusal(request, { status: 403 }) : signer.answer(request)),
+    async (apiBaseUrl) => {
+      const { client, failures, advance } = clockClient(apiBaseUrl, signer.publicKey, { onlineHeartbeat: true });
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), true);
+      const sessionToken = client._sessionToken;
+      switchedOff = true;
+      assert.equal(await client.login(CLOCK_LICENSE_KEY), false);
+      assert.deepEqual(failures, [["login_failed", "kill_switch"]]);
+      // The earlier session is as it was.
+      assert.equal(client.isAuthenticated(), true);
+      assert.equal(client._sessionToken, sessionToken);
+      advance(60);
+      await client._heartbeatTick();
+      assert.deepEqual(failures, [
+        ["login_failed", "kill_switch"],
+        ["heartbeat_failed", "kill_switch"],
+      ]);
+      assert.equal(client.isAuthenticated(), false);
+    },
+  );
+});
+
+test("selfBan never reports kill_switch or signed_out: its refusals are not signed", async () => {
+  const answers = [
+    [403, { status: "failed", error: "kill_switch" }, "unexpected_response: kill_switch without a signed refusal"],
+    [401, { status: "failed", error: " SIGNED_OUT " }, "unexpected_response: signed_out without a signed refusal"],
+    [403, { status: "kill_switch" }, "unexpected_response: kill_switch without a signed refusal"],
+    // Every other code is as before, and so is the real server's answer while the switch is on.
+    [403, { status: "failed", error: "app_disabled" }, "app_disabled"],
+    [403, { status: "failed", error: "revoked" }, "revoked"],
+  ];
+  for (const [status, answer, text] of answers) {
+    await withRecordingServer(
+      () => [status, answer],
+      async (apiBaseUrl, requests) => {
+        const signer = sessionSigner();
+        const { client, failures } = clockClient(apiBaseUrl, signer.publicKey);
+        for (const options of [{ licenseKey: CLOCK_LICENSE_KEY }, { sessionToken: "some.session.token" }]) {
+          await assert.rejects(
+            () => client.selfBan(options),
+            (error) => !(error instanceof AuthForgeError) && error.message === text,
+            text,
+          );
+        }
+        assert.deepEqual(paths(requests), ["/auth/selfban", "/auth/selfban"]);
+        assert.deepEqual(failures, []);
+      },
+    );
+  }
+});
+
 test("validateLicense() and activateOffline() report the kill switch; a signed code this SDK does not know is passed on", async () => {
   const signer = sessionSigner();
   await withRecordingServer(

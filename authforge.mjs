@@ -1618,7 +1618,7 @@ export class AuthForgeClient {
       };
       const responseObject = await this._postJson("/auth/selfban", body);
       if (!this._isSuccessStatus(responseObject?.status)) {
-        throw new Error(this._serverErrorMessage(responseObject));
+        throw this._selfBanFailure(responseObject);
       }
       return responseObject;
     }
@@ -1639,7 +1639,7 @@ export class AuthForgeClient {
     };
     const responseObject = await this._postJson("/auth/selfban", body);
     if (!this._isSuccessStatus(responseObject?.status)) {
-      throw new Error(this._serverErrorMessage(responseObject));
+      throw this._selfBanFailure(responseObject);
     }
     return responseObject;
   }
@@ -2130,6 +2130,21 @@ export class AuthForgeClient {
       return error.code;
     }
     return RESULT_CODE_RE.test(error.message) ? error.message : "unknown_error";
+  }
+
+
+  /**
+   * The failure of a refused `/auth/selfban` call: a plain Error whose
+   * message is the server's code, as before 3.2.0. That call's refusals are
+   * not signed, so the two codes that only a signed refusal may carry are
+   * `unexpected_response` here too.
+   */
+  _selfBanFailure(responseObject) {
+    const code = this._extractServerError(responseObject);
+    if (SIGNED_ONLY_ERROR_CODES.has(code)) {
+      return new Error(`unexpected_response: ${code} without a signed refusal`);
+    }
+    return new Error(this._serverErrorMessage(responseObject));
   }
 
   /**
