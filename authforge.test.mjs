@@ -3418,6 +3418,92 @@ test("the legacy fingerprint is the one 3.2.0 computed: the same inputs in the s
   assert.equal(client.getHwid(), hwidFromMachineId("hwid-app", `legacy:${legacy}`));
 });
 
+// How the three inputs of the legacy fingerprint are read. The test above
+// holds how they are joined and hashed; these hold the reads themselves, so
+// that a change to one of them (which would move every machine on the
+// fallback to another HWID) fails here.
+test("the legacy fingerprint's inputs are read as 3.2.0 read them: the address, the processor and the host name", (t) => {
+  const reader = Object.create(AuthForgeClient.prototype);
+  const entry = (mac, internal = false) => ({ address: "192.0.2.1", family: "IPv4", mac, internal });
+  const interfaces = t.mock.method(os, "networkInterfaces", () => ({}));
+  const address = (list) => {
+    interfaces.mock.mockImplementation(() => list);
+    return reader._safeMacAddress();
+  };
+  // The first interface that is not internal and whose address is not all
+  // zeros, in the order the OS lists them, in lower case with colons.
+  assert.equal(address({ lo: [entry("00:00:00:00:00:00", true)], eth0: [entry("0A:1B:2C:3D:4E:5F")], eth1: [entry("11:22:33:44:55:66")] }), "0a:1b:2c:3d:4e:5f");
+  assert.equal(address({ eth1: [entry("11:22:33:44:55:66")], eth0: [entry("0a:1b:2c:3d:4e:5f")] }), "11:22:33:44:55:66", "the first one listed, not the lowest");
+  assert.equal(address({ lo: [entry("AA:BB:CC:DD:EE:FF", true)], eth0: [entry("0a:1b:2c:3d:4e:5f")] }), "0a:1b:2c:3d:4e:5f", "an internal interface is passed over, whatever its address");
+  assert.equal(address({ tun0: [entry("00:00:00:00:00:00")], eth0: [entry("0a:1b:2c:3d:4e:5f")] }), "0a:1b:2c:3d:4e:5f", "an address of zeros is passed over");
+  assert.equal(address({ eth0: [entry("00:00:00:00:00:00"), entry(" 0A:1B:2C:3D:4E:5F ")] }), "0a:1b:2c:3d:4e:5f", "a later entry of the same interface counts, trimmed");
+  assert.equal(address({ eth0: undefined, eth1: [null, entry("")] }), "unavailable");
+  assert.equal(address({ lo: [entry("00:00:00:00:00:00", true)] }), "unavailable");
+  assert.equal(address({}), "unavailable");
+  assert.equal(address(null), "unavailable");
+  interfaces.mock.mockImplementation(() => {
+    throw new Error("no interfaces");
+  });
+  assert.equal(reader._safeMacAddress(), "unavailable");
+
+  // The model of the first processor, as the OS gives it.
+  const cpus = t.mock.method(os, "cpus", () => [{ model: "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz" }, { model: "another" }]);
+  assert.equal(reader._safeCpuInfo(), "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz");
+  cpus.mock.mockImplementation(() => [{ model: "  Apple M1  " }]);
+  assert.equal(reader._safeCpuInfo(), "  Apple M1  ", "not trimmed");
+  cpus.mock.mockImplementation(() => []);
+  assert.equal(reader._safeCpuInfo(), "unavailable");
+  cpus.mock.mockImplementation(() => [{ model: "" }]);
+  assert.equal(reader._safeCpuInfo(), "unavailable");
+  cpus.mock.mockImplementation(() => {
+    throw new Error("no cpus");
+  });
+  assert.equal(reader._safeCpuInfo(), "unavailable");
+
+  // The host name, as the OS gives it: not lower-cased, not cut at a dot.
+  const hostname = t.mock.method(os, "hostname", () => "Desk-07.Example.Lan");
+  assert.equal(reader._safeHostname(), "Desk-07.Example.Lan");
+  hostname.mock.mockImplementation(() => "");
+  assert.equal(reader._safeHostname(), "unavailable");
+  hostname.mock.mockImplementation(() => {
+    throw new Error("no name");
+  });
+  assert.equal(reader._safeHostname(), "unavailable");
+
+  // And the three together, read from the OS, are what is hashed.
+  interfaces.mock.mockImplementation(() => ({ eth0: [entry("0A:1B:2C:3D:4E:5F")] }));
+  cpus.mock.mockImplementation(() => [{ model: "Test CPU" }]);
+  hostname.mock.mockImplementation(() => "Desk-07");
+  const expected = createHash("sha256").update("mac:0a:1b:2c:3d:4e:5f|cpu:Test CPU|host:Desk-07", "utf8").digest("hex");
+  assert.equal(reader._legacyFingerprint(), expected);
+  assert.equal(expected, "3dd83c7e8f80b8a72e31cbd8bc8267acde31593aefc382cd8647749313665f0e");
+});
+
+// The warning is written after the HWID is settled, so a log writer that asks
+// the client for its HWID while it writes the line gets the settled value
+// and does not start a second settling.
+test("a console.warn that asks the client for its HWID while the fallback warning is written gets the settled HWID, once", (t) => {
+  const calls = [];
+  const Client = fakeMachineClass({ platform: "win32", regExe: null, mac: "01:23:45:67:89:ab", calls });
+  const client = new Client({ appId: "hwid-app", publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+  const seen = [];
+  let depth = 0;
+  t.mock.method(console, "warn", (message) => {
+    depth += 1;
+    assert.ok(depth < 3, "the warning must not be written from inside itself");
+    seen.push([message, client.getHwid(), client.getHwidSource(), client._hwidReportFields()]);
+    depth -= 1;
+  });
+  const hwid = client.getHwid();
+  assert.equal(seen.length, 1, "one warning");
+  assert.equal(seen[0][0], fallbackWarning("reg.exe not found"));
+  assert.equal(seen[0][1], hwid);
+  assert.equal(seen[0][2], "legacy");
+  assert.deepEqual(seen[0][3], { hwidSource: "legacy", hwidFallbackReason: "no-source", hwidFallbackAddress: "found" });
+  assert.equal(client.getHwid(), hwid);
+  assert.equal(seen.length, 1, "and none after");
+});
+
 test("a fallback without a network address says so in the report", (t) => {
   const { client, warnings } = fakeMachineClient(t, { platform: "win32", regExe: null, mac: "unavailable" });
   assert.deepEqual(client._hwidReportFields(), { hwidSource: "legacy", hwidFallbackReason: "no-source", hwidFallbackAddress: "none" });
