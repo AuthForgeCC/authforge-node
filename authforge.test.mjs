@@ -3197,6 +3197,46 @@ test("self-serve activation codes are known and fatal", () => {
   }
 });
 
+// The sections of hwid_vectors.json that the Python, C# and C++ SDKs are held
+// to (this SDK's fingerprint has no disk input and no refusal): the file is
+// what the generator writes, and the generator's reference functions give the
+// answers written out here by hand, so the vectors do not vouch for themselves.
+test("hwid_vectors.json is what its generator writes, and the reference rules for the other SDKs' fingerprint hold", async () => {
+  const generator = await import("./generate_hwid_vectors.mjs");
+  const text = await readFile(path.join(here, "hwid_vectors.json"), "utf8");
+  assert.equal(text, generator.serialize());
+
+  const volume = (mountPoint, uuid, free) =>
+    ["    Volume:", "", `      Free: ${free}`, `      Mount Point: ${mountPoint}`, `      Volume UUID: ${uuid}`, ""].join("\n");
+  const update = volume("/System/Volumes/Update/mnt1", "11111111-AAAA-4AAA-8AAA-111111111111", "1 GB (1,000 bytes)");
+  const data = (free) => volume("/System/Volumes/Data", "22222222-BBBB-4BBB-8BBB-222222222222", free);
+  const root = volume("/", "33333333-CCCC-4CCC-8CCC-333333333333", "1 GB (1,000 bytes)");
+  const dataInput = "22222222-bbbb-4bbb-8bbb-222222222222";
+  const { macosDiskInput } = generator;
+  assert.equal(macosDiskInput(`Storage:\n\n${update}\n${data("1 GB (1,000 bytes)")}\n${root}`), dataInput);
+  assert.equal(macosDiskInput(`Storage:\n\n${update}\n${data("2 GB (2,000 bytes)")}\n${root}`), dataInput, "free space is not part of the input");
+  assert.equal(macosDiskInput(`Storage:\n\n${data("1 GB (1,000 bytes)")}\n${root}`), dataInput, "nor is the order of the volumes");
+  assert.equal(macosDiskInput(`Storage:\n\n${root}\n${data("1 GB (1,000 bytes)")}`), dataInput);
+  assert.equal(macosDiskInput(`Storage:\n\n${update}\n${root}`), "33333333-cccc-4ccc-8ccc-333333333333", "no data volume: the root volume");
+  assert.equal(macosDiskInput(`Storage:\n\n${update}`), "empty");
+  assert.equal(macosDiskInput(""), "empty");
+
+  const { usableMacDisk, usableNode } = generator;
+  assert.equal(usableMacDisk("mac-unavailable", "empty"), false);
+  assert.equal(usableMacDisk("000000000000", "unavailable"), false);
+  assert.equal(usableMacDisk("00:00:00:00:00:00".replaceAll(":", ""), "disk-unavailable"), false);
+  assert.equal(usableMacDisk("mac-unavailable", "S3Z9NB0K123456A"), true, "a disk serial is enough");
+  assert.equal(usableMacDisk("0242ac110002", "empty"), true, "a network address is enough");
+  assert.equal(usableNode("0242ac110002"), true);
+  assert.equal(usableNode("010000000000"), false, "bit 40 set: Python's random number");
+  assert.equal(usableNode("000000000000"), true);
+
+  const vectors = JSON.parse(text);
+  assert.ok(vectors.macosDiskInput.cases.length >= 12);
+  assert.ok(vectors.unusable.macDisk.some((c) => c.usable) && vectors.unusable.macDisk.some((c) => !c.usable));
+  assert.ok(vectors.unusable.pythonNode.some((c) => c.usable) && vectors.unusable.pythonNode.some((c) => !c.usable));
+});
+
 test("HWID v2 helpers match hwid_vectors.json", async () => {
   const vectors = JSON.parse(await readFile(path.join(here, "hwid_vectors.json"), "utf8"));
   assert.equal(vectors.version, 3);
